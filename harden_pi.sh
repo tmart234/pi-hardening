@@ -53,6 +53,10 @@ EXTRA_UDP_PORTS="${EXTRA_UDP_PORTS-__ask__}"      # e.g. "51820"; empty = none
 UFW_STRICT_OUTGOING="${UFW_STRICT_OUTGOING:-}"    # yes|no (restrict outbound to DNS/DoT/HTTPS/NTS)
 INSTALL_FAIL2BAN="${INSTALL_FAIL2BAN:-}"
 ENABLE_CHRONY_NTS="${ENABLE_CHRONY_NTS:-}"
+ENABLE_APPARMOR="${ENABLE_APPARMOR:-}"
+DISABLE_SERIAL_CONSOLE="${DISABLE_SERIAL_CONSOLE:-}"
+SANDBOX_SERVICES="${SANDBOX_SERVICES:-}"
+RUN_LYNIS="${RUN_LYNIS:-}"
 DISABLE_BLUETOOTH="${DISABLE_BLUETOOTH:-}"
 DISABLE_AVAHI="${DISABLE_AVAHI:-}"
 SUDO_REQUIRE_PASSWORD="${SUDO_REQUIRE_PASSWORD:-}"
@@ -174,6 +178,48 @@ filter_ssh_algos() {
     echo "${out[*]}"
 }
 
+# Safely edit Raspberry Pi cmdline.txt while preserving its mandatory single-line format.
+# edit_cmdline_file <cmdline_path> <remove_serial:yes|no> <add_apparmor:yes|no>
+edit_cmdline_file() {
+    local file="$1" remove_serial="$2" add_apparmor="$3"
+    [ -f "$file" ] || return 1
+    local raw tokens=() out=() tok
+    raw="$(awk 'NF {print; exit}' "$file")"
+    [ -n "$raw" ] || return 1
+    read -r -a tokens <<<"$raw"
+    for tok in "${tokens[@]}"; do
+        if [ "$remove_serial" = yes ] && [[ $tok =~ ^console=(serial[0-9]+|ttyAMA[0-9]+|ttyS[0-9]+)(,.*)?$ ]]; then
+            continue
+        fi
+        out+=("$tok")
+    done
+    if [ "$add_apparmor" = yes ]; then
+        local has_aa=no has_sec=no
+        for tok in "${out[@]}"; do
+            [ "$tok" = "apparmor=1" ] && has_aa=yes
+            [ "$tok" = "security=apparmor" ] && has_sec=yes
+        done
+        [ "$has_aa" = no ] && out+=("apparmor=1")
+        [ "$has_sec" = no ] && out+=("security=apparmor")
+    fi
+    local new_line="${out[*]}"
+    if [ "$new_line" = "$raw" ]; then
+        return 0
+    fi
+    local tmp
+    tmp="$(mktemp)"
+    printf '%s\n' "$new_line" > "$tmp"
+    if [ "$(wc -l < "$tmp")" -ne 1 ] || ! grep -q 'root=' "$tmp"; then
+        rm -f "$tmp"
+        print_color red "Refusing to update $file: generated cmdline failed safety check."
+        return 1
+    fi
+    backup "$file"
+    cat "$tmp" > "$file"
+    rm -f "$tmp"
+    return 0
+}
+
 # --- Arguments -------------------------------------------------------------------
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -206,6 +252,10 @@ fi
 BOOT_CONFIG=""
 for f in /boot/firmware/config.txt /boot/config.txt; do
     [ -f "$f" ] && { BOOT_CONFIG="$f"; break; }
+done
+BOOT_CMDLINE=""
+for f in /boot/firmware/cmdline.txt /boot/cmdline.txt; do
+    [ -f "$f" ] && { BOOT_CMDLINE="$f"; break; }
 done
 
 print_color red "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!! WARNING !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
@@ -320,15 +370,21 @@ if [ "$EXTRA_UDP_PORTS" = "__ask__" ]; then
 fi
 for p in $EXTRA_UDP_PORTS; do valid_port "$p" || die "Invalid port in EXTRA_UDP_PORTS: $p"; done
 
-ask_yn UFW_STRICT_OUTGOING "Restrict OUTBOUND traffic to DNS/DoT/HTTP(S)/NTS/DHCP only (good for dedicated Pi-hole box)?" n
+STRICT_OUT_DEFAULT=n
+[ "$PIHOLE_MODE" = yes ] && STRICT_OUT_DEFAULT=y
+ask_yn UFW_STRICT_OUTGOING "Restrict OUTBOUND traffic to DNS/DoT/HTTP(S)/NTS/DHCP only (recommended for dedicated Pi-hole box)?" "$STRICT_OUT_DEFAULT"
 
 # --- Remaining questions ---
 ask_yn INSTALL_FAIL2BAN "Install fail2ban (~40 MB RAM; UFW rate limiting is applied either way)?" y
 ask_yn ENABLE_CHRONY_NTS "Use chrony with authenticated NTS time sync (recommended for DNSSEC/TLS on RTC-less Pi)?" y
+ask_yn ENABLE_APPARMOR "Enable AppArmor mandatory access control (takes effect after reboot)?" y
+ask_yn DISABLE_SERIAL_CONSOLE "Disable GPIO serial login console (closes physical UART login surface)?" y
+ask_yn SANDBOX_SERVICES "Apply systemd sandboxing drop-ins to fail2ban?" y
 ask_yn DISABLE_BLUETOOTH "Disable Bluetooth (firmware-level, frees the UART)?" y
 ask_yn DISABLE_AVAHI "Disable Avahi/mDNS? (you will no longer reach the Pi as <hostname>.local)" n
 ask_yn AUTO_REBOOT_UPDATES "Allow unattended-upgrades to reboot at 04:00 when a kernel update needs it?" n
 ask_yn BLOCK_USB_STORAGE "Block USB mass storage? (USB sticks/drives will stop working)" n
+ask_yn RUN_LYNIS "Install and run a Lynis security audit at the end (~2 min on Zero 2 W)?" n
 
 if [ "$(findmnt -n -o FSTYPE /tmp 2>/dev/null)" = tmpfs ] || awk '$2=="/tmp"{f=1} END{exit !f}' /etc/fstab; then
     TMPFS_TMP=already
@@ -387,6 +443,8 @@ apt-get "${APT_OPTS[@]}" full-upgrade
 PKGS=(ufw unattended-upgrades)
 [ "$INSTALL_FAIL2BAN" = yes ] && PKGS+=(fail2ban python3-systemd)
 [ "$ENABLE_CHRONY_NTS" = yes ] && PKGS+=(chrony ca-certificates)
+[ "$ENABLE_APPARMOR" = yes ] && PKGS+=(apparmor apparmor-utils)
+[ "$RUN_LYNIS" = yes ] && PKGS+=(lynis)
 # --no-install-recommends keeps the footprint small on 512 MB RAM / SD storage.
 apt-get "${APT_OPTS[@]}" install --no-install-recommends "${PKGS[@]}"
 ok "Packages up to date."
@@ -772,21 +830,29 @@ else
 fi
 
 # =================================================================================
-# 8. Minimize services / radios
+# 8. Minimize services / radios, boot hardening (AppArmor, serial), & sandboxing
 # =================================================================================
-task 8 "Disabling non-essential services..."
+task 8 "Disabling non-essential services, hardening boot, and sandboxing daemons..."
 disable_unit() {
     if systemctl list-unit-files "$1" 2>/dev/null | grep -q "^$1"; then
         systemctl disable --now "$1" &>/dev/null || true
         echo "  disabled $1"
     fi
 }
+BOOT_CONFIG_BACKED_UP=no
+backup_boot_config() {
+    if [ "$BOOT_CONFIG_BACKED_UP" = no ]; then
+        backup "$BOOT_CONFIG"
+        BOOT_CONFIG_BACKED_UP=yes
+    fi
+}
+
 if [ "$DISABLE_BLUETOOTH" = yes ]; then
     disable_unit bluetooth.service
     disable_unit hciuart.service
     if [ -n "$BOOT_CONFIG" ]; then
         if ! grep -qE '^[[:space:]]*dtoverlay=(pi3-)?disable-bt' "$BOOT_CONFIG"; then
-            backup "$BOOT_CONFIG"
+            backup_boot_config
             # Add under an explicit [all] so it is not swallowed by a model-specific section.
             printf '\n[all]\n# Added by pi-hardening: turn off the Bluetooth radio\ndtoverlay=disable-bt\n' >> "$BOOT_CONFIG"
             echo "  added dtoverlay=disable-bt to $BOOT_CONFIG (takes effect after reboot)"
@@ -795,6 +861,65 @@ if [ "$DISABLE_BLUETOOTH" = yes ]; then
         info "Could not find config.txt; Bluetooth radio is only disabled in software."
     fi
 fi
+
+if [ "$DISABLE_SERIAL_CONSOLE" = yes ]; then
+    for s in serial-getty@ttyS0.service serial-getty@ttyAMA0.service serial-getty@serial0.service; do
+        disable_unit "$s"
+    done
+    if [ -n "$BOOT_CONFIG" ]; then
+        if grep -qE '^[[:space:]]*enable_uart=1' "$BOOT_CONFIG"; then
+            backup_boot_config
+            sed -i -E 's/^([[:space:]]*)enable_uart=1/\1enable_uart=0/' "$BOOT_CONFIG"
+            echo "  switched enable_uart=1 -> enable_uart=0 in $BOOT_CONFIG"
+        elif ! grep -qE '^[[:space:]]*enable_uart=0' "$BOOT_CONFIG"; then
+            backup_boot_config
+            printf '\n[all]\n# Added by pi-hardening: disable GPIO UART console\nenable_uart=0\n' >> "$BOOT_CONFIG"
+            echo "  added enable_uart=0 to $BOOT_CONFIG (takes effect after reboot)"
+        fi
+    fi
+fi
+
+if [ "$DISABLE_SERIAL_CONSOLE" = yes ] || [ "$ENABLE_APPARMOR" = yes ]; then
+    if [ -n "$BOOT_CMDLINE" ]; then
+        if edit_cmdline_file "$BOOT_CMDLINE" "$DISABLE_SERIAL_CONSOLE" "$ENABLE_APPARMOR"; then
+            [ "$DISABLE_SERIAL_CONSOLE" = yes ] && echo "  removed serial console from $BOOT_CMDLINE (takes effect after reboot)"
+            [ "$ENABLE_APPARMOR" = yes ] && echo "  enabled apparmor=1 security=apparmor in $BOOT_CMDLINE (takes effect after reboot)"
+        fi
+    else
+        info "Could not find cmdline.txt; skipped kernel boot arguments for AppArmor/serial."
+    fi
+fi
+
+if [ "$ENABLE_APPARMOR" = yes ]; then
+    systemctl enable apparmor.service >/dev/null 2>&1 || true
+    echo "  enabled apparmor.service"
+fi
+
+if [ "$SANDBOX_SERVICES" = yes ] && [ "$INSTALL_FAIL2BAN" = yes ]; then
+    F2B_DROPIN_DIR="/etc/systemd/system/fail2ban.service.d"
+    F2B_DROPIN="$F2B_DROPIN_DIR/99-pi-hardening.conf"
+    mkdir -p "$F2B_DROPIN_DIR"
+    cat > "$F2B_DROPIN" <<EOF
+# Managed by pi-hardening v$SCRIPT_VERSION
+[Service]
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LockPersonality=yes
+EOF
+    systemctl daemon-reload
+    if systemctl restart fail2ban >/dev/null 2>&1; then
+        echo "  applied systemd sandboxing to fail2ban.service"
+    else
+        info "fail2ban failed to restart with sandbox drop-in; reverting $F2B_DROPIN."
+        rm -f "$F2B_DROPIN"
+        systemctl daemon-reload
+        systemctl restart fail2ban >/dev/null 2>&1 || true
+    fi
+fi
+
 if [ "$DISABLE_AVAHI" = yes ]; then
     disable_unit avahi-daemon.socket
     disable_unit avahi-daemon.service
@@ -805,7 +930,7 @@ if [ "$DISABLE_CLOUD_INIT" = yes ]; then
     echo "  disabled cloud-init (re-enable: sudo rm /etc/cloud/cloud-init.disabled)"
 fi
 # Never disable Wi-Fi here: on a Zero 2 W it is usually the only network link.
-ok "Services minimized."
+ok "Services, boot options, and sandboxing configured."
 
 # =================================================================================
 # 9. Accounts, console and sudo
@@ -926,6 +1051,7 @@ if [ "$PIHOLE_MODE" = yes ]; then
     echo "    Reminder: unattended-upgrades does NOT update Pi-hole; run 'sudo pihole -up' periodically."
 fi
 echo "  - fail2ban: $INSTALL_FAIL2BAN   chrony NTS: $ENABLE_CHRONY_NTS"
+echo "  - AppArmor: $ENABLE_APPARMOR   GPIO serial console disabled: $DISABLE_SERIAL_CONSOLE   systemd sandboxing: $SANDBOX_SERVICES"
 echo "  - Kernel/network sysctl hardening: $SYSCTL_CONF"
 echo "  - Automatic updates incl. Raspberry Pi repos (auto-reboot: $AUTO_REBOOT_UPDATES)."
 echo "  - Bluetooth disabled: $DISABLE_BLUETOOTH   Avahi disabled: $DISABLE_AVAHI"
@@ -935,6 +1061,15 @@ echo "  - root password locked: $LOCK_ROOT_PASSWORD   sudo requires password: $S
 echo "  - /dev/shm noexec; /tmp in RAM: $TMPFS_TMP; persistent journal capped at 64 MB."
 echo "  - cloud-init disabled: $DISABLE_CLOUD_INIT"
 echo "  - Log: $LOG_FILE   Backups: *.bak-$STAMP"
+
+if [ "$ENABLE_APPARMOR" = yes ]; then
+    LSM_NOW="$(cat /sys/kernel/security/lsm 2>/dev/null || echo unknown)"
+    if grep -qw apparmor <<<"$LSM_NOW"; then
+        echo "  - AppArmor LSM: ACTIVE now ($LSM_NOW)"
+    else
+        echo "  - AppArmor LSM: configured in $BOOT_CMDLINE (will activate after reboot)"
+    fi
+fi
 
 print_color yellow "Post-quantum cryptography readiness:"
 OPENSSL_VER="$(openssl version 2>/dev/null || echo unknown)"
@@ -955,12 +1090,29 @@ else
     echo "    TLS PQ:  NOT AVAILABLE in $OPENSSL_VER (upgrade to Raspberry Pi OS Trixie for OpenSSL 3.5+ ML-KEM)"
 fi
 
+if command -v systemd-analyze >/dev/null 2>&1; then
+    print_color yellow "systemd service exposure summary (lower is tighter):"
+    for svc in ssh.service fail2ban.service chrony.service unbound.service pihole-FTL.service; do
+        if systemctl is-active --quiet "$svc" 2>/dev/null; then
+            SCORE="$(systemd-analyze security --no-pager "$svc" 2>/dev/null | awk '/Overall exposure level/{print $NF, $(NF-1)}' || true)"
+            [ -n "$SCORE" ] && printf '    %-22s %s\n' "$svc" "$SCORE"
+        fi
+    done
+fi
+
+if [ "$RUN_LYNIS" = yes ] && command -v lynis >/dev/null 2>&1; then
+    print_color yellow "Running Lynis security audit (this takes ~2 minutes on a Zero 2 W)..."
+    lynis audit system --quick --quiet >/dev/null 2>&1 || true
+    HARDENING_IDX="$(awk -F= '/^hardening_index=/{print $2}' /var/log/lynis-report.dat 2>/dev/null || true)"
+    echo "    Lynis Hardening Index: ${HARDENING_IDX:-see /var/log/lynis.log}  (full details: /var/log/lynis.log)"
+fi
+
 print_color yellow "Services listening on the network right now (anything unexpected? remove it):"
 ss -H -tulpn 2>/dev/null | awk '$5 !~ /^(127\.|\[::1\]|\[::ffff:127\.)/ {printf "    %-4s %-28s %s\n", $1, $5, $7}' || true
 echo "    (UFW blocks inbound to anything not listed in the firewall rules above.)"
 print_color red "BEFORE closing this session, open a NEW terminal and test:"
 echo "    ssh -p $SSH_PORT $SSH_USER@<pi-address>"
-print_color red "A REBOOT is required for all changes (firmware/kernel) to take effect."
+print_color red "A REBOOT is required for all changes (firmware/kernel/AppArmor) to take effect."
 
 if [ "$ASSUME_YES" != yes ]; then
     read -r -p "Reboot now? (y/n): " REPLY

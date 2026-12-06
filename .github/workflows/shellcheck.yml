@@ -13,4 +13,5 @@ jobs:
         run: |
           bash -n harden_pi.sh
           bash -n setup_dns_dot.sh
-          shellcheck harden_pi.sh setup_dns_dot.sh
+          bash -n harden_pihole.sh
+          shellcheck harden_pi.sh setup_dns_dot.sh harden_pihole.sh

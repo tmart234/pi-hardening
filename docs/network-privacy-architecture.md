@@ -69,6 +69,38 @@ Pick the pattern that matches what your CenturyLink admin panel supports:
 > Wi-Fi to Guest) unless you strictly verify `net.ipv4.ip_forward = 0` and write interface-bound
 > firewall rules. If a dual-homed host is ever compromised, it bridges your two networks.
 
+### Would a Smart (Managed) Network Switch Help?
+**Yes for clean physical cabling and L2 isolation — no for L3 firewalling/DNS bypass enforcement.**
+
+A $25–$35 smart L2 switch (e.g., TP-Link TL-SG108E or Netgear GS308E) lets you run **both**
+your Humans LAN and your Guest/IoT VLAN through **one single switch** using two uplink cables
+from your CenturyLink router (no 802.1Q trunking required on the router):
+
+```text
+                      +-----------------------+
+                      |  CenturyLink Router   |
+                      +-----+-----------+-----+
+       Main LAN port        |           |  Guest Ethernet port
+                            |           |
+                    +-------+-----------+-------+
+                    |   8-Port Smart Switch     |
+                    |  VLAN 10 (P1-P4): Humans  |
+                    |  VLAN 20 (P5-P8): IoT     |
+                    +--+---+-------------+---+--+
+                       |   |             |   |
+                  Laptop   Pi        LG TV   Smart Hub
+```
+
+| What a Smart L2 Switch **Does** Solve | What a Smart L2 Switch **Cannot** Solve |
+|---|---|
+| Splits one physical switch cleanly into separate Humans (VLAN 10) and IoT/Guest (VLAN 20) ports | Cannot force hardcoded `8.8.8.8:53` or block outbound DoT (`853`) bypasses (that is Layer 3 routing/firewalling) |
+| Adds port isolation / protected ports (stops wired IoT devices from talking even to *each other*) and DHCP snooping | Cannot create a `Guest -> Main LAN Pi:53 ONLY` pinhole if your CenturyLink router blocks all Guest-to-Main routing |
+| Ready for 802.1Q VLAN trunks if you later upgrade your router | Cannot replace ISP router firmware or fix ISP IPv6 DNS leaks |
+
+**Upgrade priority:**
+- Need more wired ports for both Humans and IoT cleanly right now? **Smart switch** (two uplinks, VLAN 10 + VLAN 20).
+- Want full inter-VLAN firewalling (`IoT -> Pi:53 ONLY`), mandatory DNS redirection (killing hardcoded `8.8.8.8` / port `853`), and router-level VPN? Put the CenturyLink modem in **Transparent Bridge Mode** and add an **OpenWrt**, **OPNsense**, or **UniFi** router (which then pairs with a smart switch over a single 802.1Q trunk cable).
+
 ---
 
 ## 2. LG Smart TV Containment Playbook
@@ -128,38 +160,41 @@ Even on your Main LAN, devices and browsers frequently try to bypass Pi-hole:
 
 ---
 
-## 4. Recommended Pi-hole v6 Configuration & Blocklists
+## 4. Recommended Pi-hole v6 Configuration & HaGeZi Blocklists
 
-Run [`setup_dns_dot.sh`](../setup_dns_dot.sh) to put **Unbound (DoT)** behind Pi-hole on
-`127.0.0.1#5335`, then keep your blocklists lean and high-signal (Pi-hole v6 natively parses
-Adblock-syntax `||domain^` lists, which also cover subdomains):
+After installing Pi-hole v6 and running [`setup_dns_dot.sh`](../setup_dns_dot.sh), run
+[`harden_pihole.sh`](../harden_pihole.sh) to automatically apply all best-practice Pi-hole v6
+settings and subscribe to curated **[HaGeZi DNS Blocklists](https://github.com/hagezi/dns-blocklists)**
+(Pi-hole v6 natively parses Adblock `||domain^` syntax, which also covers subdomains):
 
-| Purpose | Recommended List (Pi-hole v6 Adblock format) |
+| Purpose | List Configured by `harden_pihole.sh` |
 |---|---|
-| Core ads, trackers, telemetry | `https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt` |
-| Malware, phishing, C2 threat feeds | `https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/tif.txt` |
-| LG webOS smart TV trackers | `https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/native.lgwebos.txt` |
-| Block DoH / encrypted DNS bypasses | `https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/doh-vpn-proxy-bypass.txt` |
+| Core ads, trackers, telemetry | `adblock/pro.txt` *(selectable: `light`, `normal`, `pro`, `pro.plus`, `ultimate`)* |
+| Malware, phishing, C2 threat feeds | `adblock/tif.mini.txt` on ≤600 MB RAM (Zero 2 W) / `adblock/tif.medium.txt` on 1+ GB RAM *(or `tif.txt` full)* |
+| Fake / scam websites | `adblock/fake.txt` |
+| Pop-up ads | `adblock/popupads.txt` |
+| Abused / spam TLDs | `adblock/spam-tlds-adblock.txt` |
+| Encrypted DNS (DoH) bypass blocking | `adblock/doh.txt` *(blocks public DoH without breaking personal VPNs; optional `doh-vpn-proxy-bypass.txt`)* |
+| LG webOS smart TV trackers | `adblock/native.lgwebos.txt` *(plus optional `apple`, `winoffice`, `samsung`, `roku`, `amazon`, etc.)* |
 
-> **Note on `doh-vpn-proxy-bypass.txt`:** This list also blocks some public VPN/proxy domains.
-> If you use a commercial VPN on your laptop/phone, allowlist your VPN provider's domain or
-> assign the bypass list only to an IoT group in Pi-hole (`Group Management → Groups`).
+### Key Pi-hole v6 Security & Privacy Settings Applied Automatically
+- **Upstream & DNSSEC:** Wires `dns.upstreams = ["127.0.0.1#5335"]` when local Unbound DoT is running (leaving DNSSEC validation to Unbound to avoid double-validation latency/bugs).
+- **Anti-leak & anti-bypass:** Enables `dns.bogusPriv`, `dns.domainNeeded`, `dns.CNAMEdeepInspect` (defeats CNAME cloaking), `dns.specialDomains.mozillaCanary` (blocks Firefox auto-DoH bypass), `dns.specialDomains.designatedResolver` (RFC 9462 DDR), and `dns.replyWhenBusy = "DROP"`.
+- **Disables Pi-hole v6's built-in unauthenticated NTP:** Sets `ntp.ipv4.active = false`, `ntp.ipv6.active = false`, and `ntp.sync.active = false` so Pi-hole neither exposes UDP 123 nor fights `chrony` + authenticated NTS.
+- **Unencrypted SD-card privacy:** Lowers `database.maxDBdays` to `7` (configurable down to `0`) so months of household DNS history aren't left sitting on an unencrypted SD card, and reduces SD write wear.
+- **Web UI lockdown:** Binds `webserver.port` to `127.0.0.1:80,127.0.0.1:443s` (default) so the admin dashboard is only reachable over a post-quantum encrypted SSH tunnel:
+  ```sh
+  ssh -p <SSH_PORT> -L 8080:127.0.0.1:80 <user>@<pi-address>
+  ```
+  Then open `http://localhost:8080/admin` locally in your browser.
 
 ### Keeping Pi-hole Updated
 `unattended-upgrades` updates Debian/Raspberry Pi OS packages (OpenSSH, OpenSSL, Unbound, chrony,
-kernel), **not** Pi-hole itself. Periodically run:
+kernel), **not** Pi-hole itself. Take a Teleporter backup (`sudo pihole-FTL --teleporter`) and
+periodically run:
 ```sh
 sudo pihole -up
 ```
-
-### Accessing Pi-hole Admin Safely Without Exposing Port 80/443
-When you run `harden_pi.sh` with `PIHOLE_MODE=yes` and `PIHOLE_ALLOW_WEB=none` (default),
-the Pi-hole web UI is firewalled off from the entire LAN and reached over a post-quantum
-encrypted SSH tunnel from your computer:
-```sh
-ssh -p <SSH_PORT> -L 8080:127.0.0.1:80 <user>@<pi-address>
-```
-Then open `http://localhost:8080/admin` locally in your browser.
 
 ---
 

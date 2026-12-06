@@ -261,8 +261,29 @@ if ! unbound-checkconf >/dev/null 2>&1; then
     die "unbound-checkconf failed; previous configuration restored."
 fi
 
-systemctl enable --now unbound >/dev/null 2>&1 || true
-systemctl restart unbound
+# Apply conservative systemd sandboxing to unbound.service (reverts automatically if restart fails).
+UNBOUND_DROPIN_DIR="/etc/systemd/system/unbound.service.d"
+UNBOUND_SVC_DROPIN="$UNBOUND_DROPIN_DIR/99-pi-hardening.conf"
+mkdir -p "$UNBOUND_DROPIN_DIR"
+cat > "$UNBOUND_SVC_DROPIN" <<'EOF'
+# Managed by pi-hardening (setup_dns_dot.sh)
+[Service]
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LockPersonality=yes
+EOF
+systemctl daemon-reload
+systemctl enable unbound >/dev/null 2>&1 || true
+if ! systemctl restart unbound >/dev/null 2>&1; then
+    info "unbound failed to restart with sandbox drop-in; reverting $UNBOUND_SVC_DROPIN."
+    rm -f "$UNBOUND_SVC_DROPIN"
+    systemctl daemon-reload
+    systemctl restart unbound
+fi
 ok "Unbound is running on 127.0.0.1:$UNBOUND_PORT."
 
 # --- 4. Optionally wire Pi-hole v6 ----------------------------------------------
