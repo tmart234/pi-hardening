@@ -99,7 +99,35 @@ from your CenturyLink router (no 802.1Q trunking required on the router):
 
 **Upgrade priority:**
 - Need more wired ports for both Humans and IoT cleanly right now? **Smart switch** (two uplinks, VLAN 10 + VLAN 20).
-- Want full inter-VLAN firewalling (`IoT -> Pi:53 ONLY`), mandatory DNS redirection (killing hardcoded `8.8.8.8` / port `853`), and router-level VPN? Put the CenturyLink modem in **Transparent Bridge Mode** and add an **OpenWrt**, **OPNsense**, or **UniFi** router (which then pairs with a smart switch over a single 802.1Q trunk cable).
+- Want full inter-VLAN firewalling (`IoT -> Pi:53 ONLY`), mandatory DNS redirection (killing hardcoded `8.8.8.8` / port `853`), **cross-VLAN Chromecast & Apple Home**, and router-level VPN? Put the CenturyLink modem in **Transparent Bridge Mode** and add an **OpenWrt**, **OPNsense**, or **UniFi** router (which then pairs with a smart switch over a single 802.1Q trunk cable).
+
+### Using Two Raspberry Pis (Primary + Secondary DNS)
+If you have **two Raspberry Pis**, the highest-value use is **redundant Primary + Secondary DNS**
+on your Main LAN (e.g., wired to your unmanaged **TP-Link TL-SG105** or on Main Wi-Fi):
+
+- Run the exact same `harden_pi.sh` + `setup_dns_dot.sh` + `harden_pihole.sh` setup on **both Pis**.
+- Give each Pi a static DHCP reservation, then put **Pi #1** in your router's **Primary DNS**
+  slot and **Pi #2** in the **Secondary DNS** slot.
+- **Why this beats a single Pi (and beats putting 1 Pi on Guest):**
+  - **Zero DNS leaks:** you never have to put `8.8.8.8` or your ISP in Secondary DNS.
+  - **Zero household downtime:** rebooting Pi #1 for kernel/AppArmor updates or `pihole -up`
+    never knocks the household offline (and makes `AUTO_REBOOT_UPDATES=yes` safe to enable on
+    staggered nights).
+  - **No fragile VLAN bridging:** you don't need to risk dual-homing a Pi across networks.
+  - *(Optional)* If you want custom allowlists/denylists synced automatically between both Pi-hole
+    v6 instances, run `nebula-sync` on one Pi.
+
+### Apple Home (HomeKit) & Chromecast Compatibility Matrix
+Both **Apple Home (HomeKit)** and **Google Chromecast** rely on **mDNS (`224.0.0.251:5353/udp`)**
+for discovery plus direct LAN TCP/UDP connections. Stock ISP Guest VLANs (including CenturyLink)
+block Guest ↔ Main traffic and do **not** reflect mDNS across subnets, so plan placement carefully:
+
+| Requirement | On Stock CenturyLink Router + TL-SG105 | On OpenWrt / OPNsense / UniFi Router |
+|---|---|---|
+| **Apple Home (Home Hub + HomeKit accessories)** | Keep your **Apple Home Hub** (Apple TV / HomePod) and HomeKit accessories on **Main LAN**. HomeKit works locally without cloud spying; putting HomeKit devices on CenturyLink Guest breaks discovery and control. | Can isolate HomeKit accessories on IoT VLAN with an **mDNS reflector** (`avahi-daemon` / UniFi mDNS) + one-way rule `Main -> IoT: Allow`, `IoT -> Main: Established/Related only`. |
+| **Chromecast to LG TV (all apps + Chrome tab cast)** | Local Chromecast discovery requires phone/laptop and receiver on the **same subnet**. Putting the LG TV on CenturyLink Guest blocks discovery from Main LAN phones. | Put LG TV on **IoT VLAN** + enable **mDNS reflector** + one-way `Main -> IoT: Allow` (ports `8008-8009/tcp` + media) so phones cast *into* IoT while the LG TV cannot scan or initiate connections to Main LAN. |
+| **YouTube-only casting to LG TV on Guest VLAN** | **Works across CenturyLink Guest!** Inside the LG YouTube app (`Settings → Link with TV code`), pair your phone/tablet YouTube app via TV code. YouTube pairs over the cloud, so the LG TV stays isolated on Guest while you cast YouTube from Main LAN. *(Does not cover non-YouTube Chromecast apps or Chrome desktop tab casting.)* | Works both locally (mDNS) and via TV code. |
+| **Non-HomeKit, non-casting IoT** (smart plugs, vacuums, appliances, guests) | Put on **CenturyLink Guest Wi-Fi / Guest Ethernet port** immediately. | Put on **IoT VLAN** (blocked from Main LAN; DNS forced to Pi-holes). |
 
 ---
 
@@ -111,8 +139,9 @@ webOS TVs) highlighted three distinct privacy risks on modern smart TVs:
 2. **Local Area Network (LAN) scanning** probing nearby phones and computers.
 3. **Standby microphone / audio buffering** risks when voice features or standby wakeups remain active.
 
-Note: **Pi-hole cannot stop LAN scanning or local recording**, and anything buffered while offline
-can only leave the house if the TV later reconnects to a network.
+Packet audits of LG webOS also show that webOS background daemons **frequently query hardcoded
+public DNS servers (such as `8.8.8.8`) directly**, bypassing DHCP-assigned Pi-hole unless the
+router firewall blocks or redirects outbound port `53` and `853`.
 
 ### Tier 1 — Gold Standard: Make the TV a "Dumb Monitor" (Offline Forever)
 1. **Factory reset the TV** (wipes saved Wi-Fi credentials, opt-ins, and cached telemetry).
@@ -123,16 +152,28 @@ can only leave the house if the TV later reconnects to a network.
    - **Voice Recognition / Hands-Free Voice Control:** disable in `Settings → General → AI Service`
    - **Wi-Fi / Bluetooth** (turn off if your model exposes toggles)
 4. **Microphone hardware:** check the bottom bezel of the TV for a physical mic mute switch and
-   turn it off. If your LG Magic Remote has a built-in microphone, either remove/avoid pairing
-   voice features or use a basic IR-only LG replacement remote.
-5. Plug in a dedicated streaming box over HDMI (an **Apple TV 4K** has the cleanest privacy
-   posture among mainstream streaming boxes, or use a Linux mini-PC/HTPC).
+   turn it off. If your LG Magic Remote has a built-in microphone, avoid pairing voice features
+   or use a basic IR-only LG replacement remote.
+5. Plug a dedicated streaming device into HDMI for YouTube & casting:
+   - **Apple TV 4K:** cleanest privacy posture, doubles as your **Apple Home Hub**, runs YouTube
+     (including YouTube app casting from iOS/Android) + AirPlay. *(No Google Cast for non-YouTube apps.)*
+   - **Google TV Streamer / Chromecast:** full Google Cast + YouTube without LG's ACR screen
+     fingerprinting or webOS standby-mic risks (still filter with Pi-hole).
 
-### Tier 2 — If the LG TV Must Stay Online
-1. Connect it **only** to the **CenturyLink Guest Ethernet port** or **Guest Wi-Fi** (never Main LAN).
-2. Disable **Live Plus (ACR)**, **Quick Start+**, **Advertisement/Personalization**, and **Voice**
-   in webOS settings (as above).
-3. If Guest DNS passes through Pi-hole, add **HaGeZi's LG webOS Native Tracker blocklist** (Section 4).
+### Tier 2 — Keeping the LG TV Online for Built-in YouTube & Chromecast
+1. Disable **Live Plus (ACR)**, **Quick Start+**, **Advertisement/Personalization**, and **Voice**
+   in webOS settings, and flip any physical mic mute switch off.
+2. Run [`harden_pihole.sh`](../harden_pihole.sh) so **HaGeZi `native.lgwebos.txt`** + **`pro.txt`**
+   + **`doh.txt`** block LG ad/ACR/telemetry domains without breaking YouTube. *(If YouTube
+   watch history pauses under `pro.txt`, run `sudo pihole allow s.youtube.com`.)*
+3. **Network placement tradeoff:**
+   - **Best today on CenturyLink if you only cast YouTube from phones/tablets:** plug the LG TV
+     into the **CenturyLink Guest Ethernet port** (blocks LAN scanning completely) and pair the
+     YouTube app using **Link with TV code**.
+   - **If you need full Chromecast (non-YouTube apps / Chrome tabs) on stock CenturyLink:** the
+     TV has to share the Main LAN until you add a VLAN-capable router (OpenWrt/OPNsense/UniFi)
+     with an **mDNS reflector + one-way `Main -> IoT` firewall + outbound port 53/853 block**.
+     Keep host firewalls enabled on laptops and `ADMIN_SUBNETS` / key-only SSH locked down on your Pis.
 
 ---
 
