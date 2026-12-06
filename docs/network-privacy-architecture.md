@@ -109,17 +109,27 @@ Depending on whether you want to keep your **Pi Zero 2 W** dual-homed (`wlan0` M
    - **Pi 5 (wired Gigabit Ethernet → `TL-SG105` → Main LAN):** Runs Pi-hole v6 + Unbound DoT + full HaGeZi lists (`pro.txt` + `tif.txt` full effortlessly on 4–8 GB RAM) for **Humans + Apple Home**. Supports Raspberry Pi Secure Boot.
    - **Pi Zero 2 W (USB-Ethernet → CenturyLink Guest port; disable Main Wi-Fi):** Serves DNS strictly for the **Guest/IoT VLAN** (if CenturyLink lets Guest DHCP or manual TV DNS point to it).
    - **Security win:** Zero physical bridge between Main and Guest — even a compromised Guest Pi cannot jump onto Main LAN.
-2. **Maximum network control (Solves Chromecast + Apple Home + LG TV hardcoded DNS all at once) — Pi 5 as an OpenWrt Router:**
-   - Put the CenturyLink modem in **Transparent Bridge Mode**, use **Pi 5 (built-in Gigabit Ethernet + USB-Ethernet adapter)** running **OpenWrt** as your real firewall/router, and keep the **Pi Zero 2 W** as your Pi-hole + Unbound DoT server.
-   - Unlocks true VLANs, **one-way firewall (`Main → IoT: Allow`, `IoT → Main: DROP` except Pi:53)**, **mDNS reflector** (seamless Apple Home + Chromecast across VLANs while the LG TV cannot scan Main LAN), and **forced port 53/853 redirect** (killing LG webOS hardcoded `8.8.8.8`). *(Requires a Wi-Fi AP or repurposing the CenturyLink router in AP mode, plus a cheap smart switch if wiring multiple VLANs.)*
-3. **Hardening a Dual-Homed Pi Zero 2 W (`wlan0` Main + `eth0` Guest) — if keeping current wiring:**
+2. **Recommended Dual-Pi Architecture (Solves Chromecast + Apple Home + LG TV hardcoded DNS all at once) — Pi 5 as an OpenWrt 25.12 Router + Pi Zero 2 W as Pi-hole:**
+   - Put the CenturyLink modem in **Transparent Bridge Mode**, run **[`openwrt/setup_openwrt_pi5.sh`](../openwrt/setup_openwrt_pi5.sh)** on your **Pi 5 (OpenWrt 25.12)** as your real firewall/router, and keep the **Pi Zero 2 W** cleanly **single-homed** on Main LAN (`192.168.10.2`) as your Pi-hole v6 + Unbound PQ DoT server.
+   - Unlocks true 802.1Q VLANs (Main VLAN 10 untagged + IoT VLAN 20 tagged), **one-way firewall (`Main → IoT: Allow`, `IoT → Main: DROP` except Pi:53)**, **scoped Avahi mDNS reflector** (seamless Apple Home + Chromecast across VLANs while the LG TV cannot scan Main LAN), **forced port 53 DNAT redirect** (killing LG webOS hardcoded `8.8.8.8` while preserving real IoT IPs), and outbound DoT (`853`) + IPv6 DNS leak blocking.
+   - **Full flashing, staging, smart-switch port table, and verification guide:** see **[`docs/pi5-openwrt-router.md`](pi5-openwrt-router.md)**.
+
+### Router Platform Comparison (Zero-Fee Long-Run Options)
+
+| Platform | Ongoing Fees | Hardware | Privacy & PQC | Best Fit |
+|---|---|---|---|---|
+| **OpenWrt 25.12** *(implemented in this repo)* | **$0** (open-source Linux) | Reuses your spare **Pi 5** (+ ~$15 USB3-GbE / PCIe NIC + AP) or ~$100–$150 router (GL.iNet Flint 2 / OpenWrt One) | 100% open source, zero telemetry/cloud; Dropbear 2025.89 PQ `sntrup761` or optional OpenSSH `mlkem768`; `chrony-nts` | Lowest-cost privacy router right now using hardware you already own |
+| **OPNsense** | **$0** (open-source FreeBSD) | Fanless Intel N100 mini-PC (~$150–$200) + AP *(x86-64 only — does not run on Pi 5)* | 100% open source, zero telemetry; OpenSSL 3.5+ native `X25519MLKEM768`, PQ OpenSSH & IPsec | Best future dedicated x86 firewall upgrade (frees both Pis for redundant Pi-holes) |
+| **UniFi** | **$0** mandatory *(optional CyberSecure IPS add-on not needed)* | Cloud Gateway Ultra (~$129) + UniFi AP (~$100–$190) | Closed-source Ubiquiti firmware (supports local-only account, but opaque PQC roadmap & vendor lock-in) | Easiest GUI & selective per-service mDNS proxy if convenience outweighs open-source purity |
+
+3. **Hardening a Dual-Homed Pi Zero 2 W (`wlan0` Main + `eth0` Guest) — if staying on stock CenturyLink:**
    - [`harden_pi.sh`](../harden_pi.sh) automatically detects multi-homed Pis and applies five mandatory isolation controls:
      1. **`net.ipv4.ip_forward = 0`** and **`net.ipv6.conf.*.forwarding = 0`** (kernel will never route packets between `eth0` and `wlan0`).
      2. **`ufw default deny routed`** (firewall-layer block on inter-interface forwarding).
      3. **`net.ipv4.conf.*.rp_filter = 2`** (loose mode so replies on the secondary VLAN interface aren't silently dropped) + **`arp_ignore = 1` / `arp_announce = 2`** (prevents cross-interface ARP leakage).
      4. **`ADMIN_IFACE=wlan0`** (restricts SSH, optional Pi-hole Web UI, and `avahi-daemon` strictly to Main LAN — the Guest USB-Ethernet interface can **only** reach DNS port `53`).
      5. **`PIHOLE_WEB_BIND=local`** in [`harden_pihole.sh`](../harden_pihole.sh) (Pi-hole Web UI listens only on `127.0.0.1`, unreachable from Guest even if UFW were bypassed).
-   - **Alternative 2-Pi Main-LAN redundancy:** If you don't need Guest-side Pi-hole, putting **both** Pis on Main LAN (Pi 5 = Primary DNS, Pi Zero 2 W = Secondary DNS) gives zero DNS leaks and zero downtime when rebooting either Pi.
+   - **Alternative 2-Pi Main-LAN redundancy:** If you later upgrade to a dedicated x86 OPNsense router, putting **both** Pis on Main LAN (Pi 5 = Primary DNS, Pi Zero 2 W = Secondary DNS) gives zero DNS leaks and zero downtime when rebooting either Pi.
 
 > **Why not run an mDNS reflector on a dual-homed Pi behind a CenturyLink router?**
 > Even if mDNS advertised the LG TV's Guest IP onto Main LAN, your phone's direct Chromecast

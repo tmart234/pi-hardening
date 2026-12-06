@@ -48,6 +48,9 @@ PIHOLE_WEB_BIND="${PIHOLE_WEB_BIND:-}"               # local | https | keep
 PIHOLE_MAX_DB_DAYS="${PIHOLE_MAX_DB_DAYS:-}"         # integer days (default 7; 0 disables long-term DB)
 PIHOLE_PRIVACY_LEVEL="${PIHOLE_PRIVACY_LEVEL:-}"     # 0 | 1 | 2 | 3
 DISABLE_PIHOLE_NTP="${DISABLE_PIHOLE_NTP:-}"         # yes | no
+REV_SERVER_ROUTER="${REV_SERVER_ROUTER-__ask__}"     # e.g. "192.168.10.1" (OpenWrt Pi 5 IP; blank skips)
+REV_SERVER_SUBNETS="${REV_SERVER_SUBNETS:-}"         # space-separated CIDRs, e.g. "192.168.10.0/24 192.168.20.0/24"
+REV_SERVER_DOMAIN="${REV_SERVER_DOMAIN:-lan}"        # local DHCP domain (OpenWrt default: lan)
 
 print_color() {
     case "$1" in
@@ -92,6 +95,29 @@ valid_native_tracker() {
         apple|amazon|huawei|oppo-realme|roku|samsung|tiktok|tiktok.extended|vivo|winoffice|xiaomi) return 0 ;;
         *) return 1 ;;
     esac
+}
+
+valid_ipv4() {
+    [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    local IFS=. o
+    # shellcheck disable=SC2206
+    local octets=($1)
+    for o in "${octets[@]}"; do
+        [[ $o =~ ^0[0-9] ]] && return 1
+        [ "$o" -le 255 ] || return 1
+    done
+    return 0
+}
+
+valid_ipv4_cidr() {
+    [[ $1 == */* ]] || return 1
+    local ip="${1%/*}" prefix="${1#*/}"
+    valid_ipv4 "$ip" || return 1
+    [[ $prefix =~ ^[0-9]+$ ]] && [ "$prefix" -ge 8 ] && [ "$prefix" -le 32 ]
+}
+
+valid_local_domain() {
+    [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]
 }
 
 # Run SQL against Pi-hole's gravity.db using pihole-FTL's bundled SQLite engine
@@ -218,6 +244,21 @@ esac
 NTP_DEFAULT=y
 ask_yn DISABLE_PIHOLE_NTP "Disable Pi-hole's built-in unauthenticated NTP server/client (prevents conflict with chrony NTS)?" "$NTP_DEFAULT"
 
+if [ "$REV_SERVER_ROUTER" = "__ask__" ]; then
+    ask REV_SERVER_ROUTER "Conditional Forwarding router IP for local DHCP hostnames (e.g. Pi 5 OpenWrt IP 192.168.10.1; blank = skip)" ""
+fi
+if [ -n "$REV_SERVER_ROUTER" ]; then
+    valid_ipv4 "$REV_SERVER_ROUTER" || die "Invalid REV_SERVER_ROUTER: '$REV_SERVER_ROUTER'"
+    if [ -z "$REV_SERVER_SUBNETS" ]; then
+        DEFAULT_REV_SUBNET="$(awk -F. '{printf "%s.%s.%s.0/24", $1, $2, $3}' <<< "$REV_SERVER_ROUTER")"
+        ask REV_SERVER_SUBNETS "Subnets to forward reverse PTR lookups for (space-separated CIDRs, e.g. '192.168.10.0/24 192.168.20.0/24')" "$DEFAULT_REV_SUBNET"
+    fi
+    for s in $REV_SERVER_SUBNETS; do
+        valid_ipv4_cidr "$s" || die "Invalid CIDR in REV_SERVER_SUBNETS: '$s'"
+    done
+    valid_local_domain "$REV_SERVER_DOMAIN" || die "Invalid REV_SERVER_DOMAIN: '$REV_SERVER_DOMAIN'"
+fi
+
 # =================================================================================
 # 1. Backup existing Pi-hole state
 # =================================================================================
@@ -263,6 +304,17 @@ fi
 pihole-FTL --config dns.rateLimit.count 1000 >/dev/null
 pihole-FTL --config dns.rateLimit.interval 60 >/dev/null
 pihole-FTL --config dns.listeningMode "$PIHOLE_LISTENING_MODE" >/dev/null
+
+# Optional Conditional Forwarding (resolves local DHCP hostnames from OpenWrt router)
+if [ -n "$REV_SERVER_ROUTER" ]; then
+    REV_JSON=""
+    for s in $REV_SERVER_SUBNETS; do
+        REV_ENTRY="\"true,${s},${REV_SERVER_ROUTER},${REV_SERVER_DOMAIN}\""
+        REV_JSON="${REV_JSON:+${REV_JSON},}${REV_ENTRY}"
+    done
+    pihole-FTL --config dns.revServers "[${REV_JSON}]" >/dev/null
+    echo "  conditional forwarding: $REV_SERVER_SUBNETS -> $REV_SERVER_ROUTER (domain: $REV_SERVER_DOMAIN)"
+fi
 
 # Minimize stored household browsing history on the unencrypted SD card
 pihole-FTL --config database.maxDBdays "$PIHOLE_MAX_DB_DAYS" >/dev/null

@@ -1,77 +1,95 @@
 # pi-hardening
 
-Complete security hardening, encrypted Post-Quantum DNS, and automated Pi-hole v6
-configuration for a **Raspberry Pi Zero 2 W** running **Raspberry Pi OS Lite**
-(**Trixie / Debian 13** recommended for native post-quantum OpenSSH 10 + OpenSSL 3.5;
-also supports Bookworm and other Pi models).
+Complete two-Pi privacy, VLAN segmentation, Post-Quantum Cryptography (PQC), and
+DNS hardening toolkit for:
+1. **Raspberry Pi 5** running **OpenWrt 25.12** — perimeter firewall/router, Main vs. IoT
+   802.1Q VLAN isolation, forced DNS redirection (blocking LG webOS hardcoded `8.8.8.8` and
+   outbound DoT `853`), scoped mDNS reflection for cross-VLAN Apple Home + Chromecast,
+   Post-Quantum SSH, HTTPS LuCI, and authenticated NTS time sync.
+2. **Raspberry Pi Zero 2 W** running **Raspberry Pi OS Lite (Trixie / Debian 13)** —
+   hardened OS, Post-Quantum SSH + Unbound DNS-over-TLS (`X25519MLKEM768`), and
+   automated Pi-hole v6 with curated HaGeZi blocklists.
+
+*(Each Pi's scripts also work standalone if you only deploy one of them.)*
 
 ## What's in this repo
 
+### Raspberry Pi 5 — OpenWrt 25.12 Router (`openwrt/`)
+- [`openwrt/setup_openwrt_pi5.sh`](openwrt/setup_openwrt_pi5.sh) — Pure POSIX (`ash`)
+  OpenWrt 25.12 configurator (auto-detects `apk` / `opkg`): full `sysupgrade` backup,
+  LAN-only key-only SSH (Dropbear 2025.89 PQ `sntrup761` or optional OpenSSH `mlkem768`),
+  HTTPS LuCI bound to LAN/localhost, `chrony-nts` authenticated time sync, DSA `br-lan`
+  VLAN filtering (Main VLAN 10 untagged + IoT VLAN 20 tagged), optional CenturyLink WAN
+  (DHCP/PPPoE + VLAN 201), stealth WAN & one-way `Main -> IoT` Firewall4 rules, forced
+  DNAT DNS redirect to Pi-hole + port 853/IPv6 DNS leak block, and scoped `avahi-nodbus-daemon`
+  mDNS reflector (`Main <-> IoT` only, never WAN).
+- [`docs/pi5-openwrt-router.md`](docs/pi5-openwrt-router.md) — Step-by-step Pi 5 OpenWrt 25.12
+  flashing guide (Firmware Selector package list), zero-downtime staging, CenturyLink Bridge
+  Mode cutover, Smart Switch + VLAN AP port table, verification tests, and `owut` upgrades.
+
+### Raspberry Pi Zero 2 W — Pi-hole v6 + Post-Quantum DoT (root scripts)
 - [`harden_pi.sh`](harden_pi.sh) **(v7)** — OS hardening, Post-Quantum SSH configuration,
-  Pi-hole/DNS-aware UFW firewall (with optional strict egress), fail2ban, authenticated NTS
-  time sync (`chrony`), **AppArmor**, **GPIO serial console disable**, **systemd sandboxing**,
-  optional **Lynis** audit, and a Post-Quantum readiness report.
+  Pi-hole/DNS-aware UFW firewall (with strict egress and multi-homed protection), fail2ban,
+  authenticated NTS time sync (`chrony`), **AppArmor**, **GPIO serial console disable**,
+  **systemd sandboxing**, optional **Lynis** audit, and a Post-Quantum readiness report.
 - [`setup_dns_dot.sh`](setup_dns_dot.sh) — Sets up **Unbound** on `127.0.0.1:5335` behind
   Pi-hole using **DNS-over-TLS (DoT)** with DNSSEC validation, systemd sandboxing, and
   automatic Post-Quantum TLS 1.3 (`X25519MLKEM768` on Trixie).
 - [`harden_pihole.sh`](harden_pihole.sh) — Configures **Pi-hole v6** to best-practice
   privacy/security settings (CNAME deep inspection, anti-bypass domains, localhost-only web UI,
-  7-day SD-card query retention, disabling Pi-hole's built-in unauthenticated NTP) and
-  automatically subscribes to curated **[HaGeZi DNS Blocklists](https://github.com/hagezi/dns-blocklists)**
-  (Multi PRO, RAM-sized Threat Intelligence Feeds, Fake/Scam, Pop-Ups, Spam TLDs, DoH Bypass,
-  and LG webOS Smart TV trackers).
-- [`docs/network-privacy-architecture.md`](docs/network-privacy-architecture.md) — Home network
-  segmentation guide (Humans vs. IoT / Guest VLAN with a CenturyLink router & dumb or smart
-  switch), LG Smart TV containment, DNS bypass prevention, and PQC verification commands.
+  7-day SD-card query retention, optional OpenWrt Conditional Forwarding, disabling Pi-hole's
+  built-in unauthenticated NTP) and automatically subscribes to curated
+  **[HaGeZi DNS Blocklists](https://github.com/hagezi/dns-blocklists)** (Multi PRO, RAM-sized
+  Threat Intelligence Feeds, Fake/Scam, Pop-Ups, Spam TLDs, DoH Bypass, and LG webOS trackers).
 
-## Before you start
+### Network Architecture Reference
+- [`docs/network-privacy-architecture.md`](docs/network-privacy-architecture.md) — Dual-Pi
+  vs. stock CenturyLink topology, router comparison (OpenWrt vs. OPNsense vs. UniFi), Apple
+  Home + Chromecast compatibility matrix, LG Smart TV containment, and PQC verification.
 
+## Quickstart — Two-Pi Setup Order
+
+### Part A: Raspberry Pi 5 (OpenWrt 25.12 Router)
+Follow [`docs/pi5-openwrt-router.md`](docs/pi5-openwrt-router.md) to flash OpenWrt 25.12
+(`bcm27xx/bcm2712`), set a root password, copy your SSH key, and run:
+```sh
+scp openwrt/setup_openwrt_pi5.sh root@192.168.1.1:/root/
+ssh root@192.168.1.1 'sh /root/setup_openwrt_pi5.sh'
+```
+*(At the end, the Pi 5 prints the exact matching commands for your Pi Zero 2 W with your chosen subnets.)*
+
+### Part B: Raspberry Pi Zero 2 W (Pi-hole v6 + Unbound PQ DoT)
 1. Flash **Raspberry Pi OS Lite (Trixie / Debian 13)** with Raspberry Pi Imager. Set a username,
-   password, Wi-Fi and enable SSH.
-2. On **your computer**, create a key and copy it to the Pi:
+   password, network (single-homed on Main LAN, e.g. `192.168.10.2`), and enable SSH.
+2. On **your computer**, create a key and copy it to the Pi Zero 2 W:
    ```sh
    ssh-keygen -t ed25519
-   ssh-copy-id <user>@<pi-address>
+   ssh-copy-id <user>@192.168.10.2
    ```
-   If you skip this, the script asks you to paste a public key, and stops if you don't.
-   It never turns off password login for a user that has no active key.
+   If you skip this, `harden_pi.sh` asks you to paste a public key and stops if you don't —
+   it never disables password login without an active key.
+3. Run the Pi Zero 2 W scripts in order:
+   ```sh
+   # 1. Harden Pi OS (allowing DNS from both Main VLAN 10 and IoT VLAN 20; SSH Main-only)
+   sudo PIHOLE_MODE=yes \
+        ADMIN_SUBNETS="192.168.10.0/24" \
+        DNS_ALLOW_SUBNETS="192.168.10.0/24 192.168.20.0/24" \
+        ./harden_pi.sh -y
+   # Keep your SSH session open, verify a new SSH login, then reboot.
 
-## Recommended Setup Order
+   # 2. Install Pi-hole v6
+   curl -sSL https://install.pi-hole.net | bash
 
-### 1. Harden the Pi OS
-```sh
-curl -O https://raw.githubusercontent.com/tmart234/pi-hardening/main/harden_pi.sh
-less harden_pi.sh            # read it first
-chmod +x harden_pi.sh
-sudo ./harden_pi.sh
-```
-All questions come first so `apt full-upgrade` runs unattended. **Keep your SSH session open**
-and test a new login (`ssh -p <port> <user>@<pi>`) before rebooting (reboot activates kernel,
-Bluetooth, GPIO serial, and AppArmor changes).
+   # 3. Configure Encrypted Post-Quantum DNS-over-TLS (Unbound on 127.0.0.1:5335)
+   sudo UPSTREAM_PROVIDER=cloudflare ./setup_dns_dot.sh -y
 
-### 2. Install Pi-hole v6
-```sh
-curl -sSL https://install.pi-hole.net | bash
-```
-
-### 3. Configure Encrypted Post-Quantum DNS-over-TLS (Unbound)
-```sh
-curl -O https://raw.githubusercontent.com/tmart234/pi-hardening/main/setup_dns_dot.sh
-less setup_dns_dot.sh
-chmod +x setup_dns_dot.sh
-sudo ./setup_dns_dot.sh
-```
-
-### 4. Harden Pi-hole v6 & Load HaGeZi Blocklists
-```sh
-curl -O https://raw.githubusercontent.com/tmart234/pi-hardening/main/harden_pihole.sh
-less harden_pihole.sh
-chmod +x harden_pihole.sh
-sudo ./harden_pihole.sh
-```
-This backs up Pi-hole first (`/root/pihole-teleporter-bak-*.zip`), applies hardened FTL settings,
-subscribes to HaGeZi's curated lists, wires `127.0.0.1#5335` automatically if Unbound is
-running, and rebuilds gravity.
+   # 4. Harden Pi-hole v6, load HaGeZi lists, and enable OpenWrt Conditional Forwarding
+   sudo PIHOLE_LISTENING_MODE=ALL \
+        REV_SERVER_ROUTER="192.168.10.1" \
+        REV_SERVER_SUBNETS="192.168.10.0/24 192.168.20.0/24" \
+        ./harden_pihole.sh -y
+   ```
+   *(All scripts can also be run interactively without `-y`.)*
 
 ---
 
@@ -141,6 +159,14 @@ sudo HAGEZI_TIER=pro EXTRA_NATIVE_TRACKERS="apple winoffice" ./harden_pihole.sh 
 | `PIHOLE_MAX_DB_DAYS` | `7` | Days of DNS history kept on SD card (`0` disables long-term DB) |
 | `PIHOLE_PRIVACY_LEVEL` | `0` | Pi-hole FTL privacy level (`0`–`3`) |
 | `DISABLE_PIHOLE_NTP` | `yes` | Turn off Pi-hole v6's unauthenticated NTP server/client so `chrony` NTS owns time |
+| `REV_SERVER_ROUTER` | *(none)* | OpenWrt Pi 5 router IP for Conditional Forwarding (e.g. `192.168.10.1`) |
+| `REV_SERVER_SUBNETS` | derived `/24` | Space-separated CIDRs to resolve local hostnames for (e.g. `"192.168.10.0/24 192.168.20.0/24"`) |
+| `REV_SERVER_DOMAIN` | `lan` | Local DHCP domain (matches OpenWrt `lan`) |
+
+### Non-interactive (`openwrt/setup_openwrt_pi5.sh`)
+
+See the complete environment-variable reference and flashing guide in
+[`docs/pi5-openwrt-router.md`](docs/pi5-openwrt-router.md).
 
 ## What `harden_pi.sh` does
 
@@ -180,8 +206,8 @@ as `<file>.bak-<timestamp>`. You can re-run all scripts safely.
   keys are no longer counted as active keys.
 - **Pi-hole & DNS firewall profile**: added `PIHOLE_MODE`, `DNS_ALLOW_SUBNETS`,
   `PIHOLE_ALLOW_WEB` (default SSH-tunnel-only), `PIHOLE_ALLOW_DHCP`, `EXTRA_UDP_PORTS`,
-  `ADMIN_SUBNETS` (with SSH self-lockout protection), and `UFW_STRICT_OUTGOING` (defaults `yes`
-  in `PIHOLE_MODE`).
+  `ADMIN_SUBNETS` (with SSH self-lockout protection), `ADMIN_IFACE` (dual-homed protection),
+  and `UFW_STRICT_OUTGOING` (defaults `yes` in `PIHOLE_MODE`).
 - **Post-Quantum SSH & readiness audit**: prioritizes `mlkem768x25519-sha256` /
   `sntrup761x25519-sha512`, restricts ciphers/MACs to 256-bit AEAD / EtM SHA-2, adds optional
   `SSH_REQUIRE_PQ_KEX`, disables agent/tunnel/stream forwarding, and reports OpenSSH + OpenSSL
@@ -189,10 +215,14 @@ as `<file>.bak-<timestamp>`. You can re-run all scripts safely.
 - **Implemented all optional OS hardening**: `chrony` + NTS authenticated time sync, AppArmor,
   GPIO serial console removal, systemd service sandboxing (`fail2ban` + `unbound`), and
   optional Lynis audit.
+- **Added Pi 5 OpenWrt 25.12 router automation**: [`openwrt/setup_openwrt_pi5.sh`](openwrt/setup_openwrt_pi5.sh)
+  and [`docs/pi5-openwrt-router.md`](docs/pi5-openwrt-router.md) for DSA Main/IoT VLANs,
+  forced Pi-hole DNS redirection, DoT/IPv6 leak blocks, scoped Avahi mDNS reflection (Apple
+  Home + Chromecast), PQ SSH, HTTPS LuCI, and `chrony-nts`.
 - **Added [`setup_dns_dot.sh`](setup_dns_dot.sh)** (Unbound DoT + PQ TLS 1.3 + DNSSEC),
-  **[`harden_pihole.sh`](harden_pihole.sh)** (automated Pi-hole v6 hardening + curated HaGeZi
-  DNS Blocklists), and **[`docs/network-privacy-architecture.md`](docs/network-privacy-architecture.md)**
-  (CenturyLink Guest VLAN + dumb/smart switch topology & LG Smart TV containment).
+  **[`harden_pihole.sh`](harden_pihole.sh)** (automated Pi-hole v6 hardening, curated HaGeZi
+  DNS Blocklists, and OpenWrt Conditional Forwarding), and
+  **[`docs/network-privacy-architecture.md`](docs/network-privacy-architecture.md)**.
 
 ## Hardware / External Limits to Keep in Mind
 
