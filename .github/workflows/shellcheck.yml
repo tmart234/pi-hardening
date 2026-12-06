@@ -12,4 +12,5 @@ jobs:
       - name: Lint shell scripts
         run: |
           bash -n harden_pi.sh
-          shellcheck harden_pi.sh
+          bash -n setup_dns_dot.sh
+          shellcheck harden_pi.sh setup_dns_dot.sh

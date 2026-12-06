@@ -1,19 +1,21 @@
 #!/bin/bash
 # =================================================================================
-# Raspberry Pi Zero 2 W - Security Hardening Script (v6)
+# Raspberry Pi Zero 2 W - Security Hardening Script (v7)
 #
 # Targets Raspberry Pi OS Lite (Bookworm / Trixie, 32- or 64-bit). Also works on
-# older releases and other Pi models, but defaults are tuned for the Zero 2 W:
+# other Pi models and older releases, but defaults are tuned for the Zero 2 W:
 #   - 512 MB RAM and slow SD storage: lean package installs, no extra daemons.
 #   - Wi-Fi is usually the ONLY network link: it is never touched.
 #   - Bluetooth is disabled at the firmware level (dtoverlay=disable-bt).
+#   - Optional Pi-hole/DNS firewall profile, Post-Quantum SSH hardening, and
+#     authenticated Network Time Security (chrony + NTS) for RTC-less Pis.
 #
 # All questions are asked up front, so the long apt upgrade (often 20+ minutes
 # on a Zero 2 W) and everything after it run unattended.
 #
 # Non-interactive use: set any of the variables below in the environment and
 # pass -y to accept defaults for the rest, e.g.
-#   sudo SSH_PORT=2222 EXTRA_TCP_PORTS="443" ./harden_pi.sh -y
+#   sudo SSH_PORT=2222 PIHOLE_MODE=yes ADMIN_SUBNETS="192.168.0.0/24" ./harden_pi.sh -y
 #
 # WARNING: Password SSH login is disabled. The script refuses to continue unless
 #          the chosen user already has an SSH public key installed (or you paste
@@ -23,7 +25,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="6"
+SCRIPT_VERSION="7"
 LOG_FILE="/var/log/pi-hardening.log"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 SSHD_DROPIN="/etc/ssh/sshd_config.d/00-pi-hardening.conf"
@@ -32,13 +34,25 @@ F2B_JAIL="/etc/fail2ban/jail.d/zz-pi-hardening.local"
 UU_CONF="/etc/apt/apt.conf.d/52pi-hardening-unattended-upgrades"
 MODPROBE_CONF="/etc/modprobe.d/pi-hardening.conf"
 JOURNALD_CONF="/etc/systemd/journald.conf.d/pi-hardening.conf"
+CHRONY_DROPIN="/etc/chrony/conf.d/99-pi-hardening-nts.conf"
+PRIVATE_SUBNETS="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7 fe80::/10"
 
 # --- Tunables (environment overrides; prompted for when unset) -------------------
 ASSUME_YES="${ASSUME_YES:-no}"
 SSH_USER="${SSH_USER:-}"
 SSH_PORT="${SSH_PORT:-}"
-EXTRA_TCP_PORTS="${EXTRA_TCP_PORTS-__ask__}"   # e.g. "443 8080"; empty = none
+SSH_REQUIRE_PQ_KEX="${SSH_REQUIRE_PQ_KEX:-}"
+SSH_ALLOW_LOCAL_FORWARD="${SSH_ALLOW_LOCAL_FORWARD:-}"
+ADMIN_SUBNETS="${ADMIN_SUBNETS-__ask__}"          # e.g. "192.168.0.0/24"; empty = any
+PIHOLE_MODE="${PIHOLE_MODE:-}"                    # yes|no (auto-detected if Pi-hole present)
+DNS_ALLOW_SUBNETS="${DNS_ALLOW_SUBNETS:-}"        # defaults to private LAN subnets
+PIHOLE_ALLOW_WEB="${PIHOLE_ALLOW_WEB:-}"          # none|https|http
+PIHOLE_ALLOW_DHCP="${PIHOLE_ALLOW_DHCP:-}"        # yes|no
+EXTRA_TCP_PORTS="${EXTRA_TCP_PORTS-__ask__}"      # e.g. "443 8080"; empty = none
+EXTRA_UDP_PORTS="${EXTRA_UDP_PORTS-__ask__}"      # e.g. "51820"; empty = none
+UFW_STRICT_OUTGOING="${UFW_STRICT_OUTGOING:-}"    # yes|no (restrict outbound to DNS/DoT/HTTPS/NTS)
 INSTALL_FAIL2BAN="${INSTALL_FAIL2BAN:-}"
+ENABLE_CHRONY_NTS="${ENABLE_CHRONY_NTS:-}"
 DISABLE_BLUETOOTH="${DISABLE_BLUETOOTH:-}"
 DISABLE_AVAHI="${DISABLE_AVAHI:-}"
 SUDO_REQUIRE_PASSWORD="${SUDO_REQUIRE_PASSWORD:-}"
@@ -47,6 +61,7 @@ BLOCK_USB_STORAGE="${BLOCK_USB_STORAGE:-}"
 TMPFS_TMP="${TMPFS_TMP:-}"
 DISABLE_CLOUD_INIT="${DISABLE_CLOUD_INIT:-}"
 LOCK_ROOT_PASSWORD="${LOCK_ROOT_PASSWORD:-}"
+ALLOW_ADMIN_LOCKOUT="${ALLOW_ADMIN_LOCKOUT:-no}"  # internal override for testing/non-SSH runs
 
 # --- Helpers ---------------------------------------------------------------------
 print_color() {
@@ -92,18 +107,78 @@ ask() {
 
 backup() { [ -e "$1" ] && cp -a "$1" "$1.bak-$STAMP" && info "Backed up $1 -> $1.bak-$STAMP"; return 0; }
 
+# Count active (non-commented) modern SSH public keys. Ignore comment lines and
+# removed ssh-dss keys so a commented-out or unusable key never tricks lockout protection.
 count_keys() {
     [ -f "$1" ] || { echo 0; return; }
-    grep -cE '(^|[[:space:]])(ssh-(ed25519|rsa|dss)|ecdsa-sha2-[a-z0-9]+|sk-[a-z0-9@.-]+)[[:space:]]+AAAA' "$1" || true
+    awk '
+        /^[[:space:]]*($|#)/ { next }
+        /(^|[[:space:]])(ssh-(ed25519|rsa)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)[[:space:]]+AAAA/ { c++ }
+        END { print c + 0 }
+    ' "$1"
 }
 
 valid_port() { [[ $1 =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+
+# Validate an IPv4 or IPv6 address or CIDR (e.g. 192.168.0.0/24, 10.0.0.5, fc00::/7).
+valid_cidr() {
+    local item="$1" addr prefix o1 o2 o3 o4
+    if [[ $item == *:* ]]; then
+        addr="${item%%/*}"
+        [[ $addr =~ ^[0-9A-Fa-f:]+$ ]] || return 1
+        if [[ $item == */* ]]; then
+            prefix="${item#*/}"
+            [[ $prefix =~ ^[0-9]+$ ]] && [ "$prefix" -ge 0 ] && [ "$prefix" -le 128 ] || return 1
+        fi
+        return 0
+    fi
+    addr="${item%%/*}"
+    [[ $addr =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    o1="${BASH_REMATCH[1]}"; o2="${BASH_REMATCH[2]}"; o3="${BASH_REMATCH[3]}"; o4="${BASH_REMATCH[4]}"
+    [ "$o1" -le 255 ] && [ "$o2" -le 255 ] && [ "$o3" -le 255 ] && [ "$o4" -le 255 ] || return 1
+    if [[ $item == */* ]]; then
+        prefix="${item#*/}"
+        [[ $prefix =~ ^[0-9]+$ ]] && [ "$prefix" -ge 0 ] && [ "$prefix" -le 32 ] || return 1
+    fi
+    return 0
+}
+
+# Check whether an IP falls inside any CIDR in a space-separated list.
+# Returns 0 if covered (or if python3 is unavailable to verify), 1 if definitely excluded.
+ip_in_cidrs() {
+    local ip="$1" cidrs="$2"
+    command -v python3 >/dev/null || return 0
+    python3 - "$ip" "$cidrs" <<'PY'
+import ipaddress, sys
+try:
+    ip = ipaddress.ip_address(sys.argv[1])
+    nets = [ipaddress.ip_network(c, strict=False) for c in sys.argv[2].split()]
+except ValueError:
+    sys.exit(2)
+sys.exit(0 if any(ip in n for n in nets) else 1)
+PY
+}
+
+# Filter a comma-separated list of desired SSH algorithms against what OpenSSH supports.
+filter_ssh_algos() {
+    local query="$1" wanted="$2" supported avail out=() item
+    supported="$(ssh -Q "$query" 2>/dev/null || true)"
+    [ -n "$supported" ] || return 0
+    IFS=',' read -r -a avail <<<"$wanted"
+    for item in "${avail[@]}"; do
+        if grep -qx "$item" <<<"$supported"; then
+            out+=("$item")
+        fi
+    done
+    local IFS=','
+    echo "${out[*]}"
+}
 
 # --- Arguments -------------------------------------------------------------------
 while [ $# -gt 0 ]; do
     case "$1" in
         -y|--yes) ASSUME_YES=yes ;;
-        -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
         *) die "Unknown argument: $1 (use -h for help)" ;;
     esac
     shift
@@ -115,6 +190,8 @@ done
 [ "$(id -u)" -eq 0 ] || die "This script must be run as root. Please use sudo."
 command -v apt-get >/dev/null || die "apt-get not found; this script targets Raspberry Pi OS / Debian."
 
+[ -e "$LOG_FILE" ] || install -m 640 /dev/null "$LOG_FILE"
+chmod 640 "$LOG_FILE" 2>/dev/null || true
 exec > >(tee -a "$LOG_FILE") 2>&1
 echo "=== pi-hardening v$SCRIPT_VERSION run started $(date -Is) ==="
 
@@ -145,13 +222,15 @@ if [ -z "$SSH_USER" ]; then
     [ "$DEFAULT_USER" = root ] && DEFAULT_USER=""
     ask SSH_USER "User that will log in over SSH" "$DEFAULT_USER"
 fi
-[ -n "$SSH_USER" ] && [ "$SSH_USER" != root ] || die "A non-root SSH user is required."
+if [ -z "$SSH_USER" ] || [ "$SSH_USER" = root ]; then
+    die "A non-root SSH user is required."
+fi
 id "$SSH_USER" &>/dev/null || die "User '$SSH_USER' does not exist."
 USER_HOME="$(getent passwd "$SSH_USER" | cut -d: -f6)"
 AUTH_KEYS="$USER_HOME/.ssh/authorized_keys"
 
 if [ "$(count_keys "$AUTH_KEYS")" -eq 0 ]; then
-    print_color red "No SSH public key found in $AUTH_KEYS."
+    print_color red "No active SSH public key found in $AUTH_KEYS."
     info "Generate a key on YOUR computer (not the Pi), e.g.:  ssh-keygen -t ed25519"
     info "then either run 'ssh-copy-id $SSH_USER@<pi-address>' from that computer, or paste"
     info "the contents of ~/.ssh/id_ed25519.pub below."
@@ -168,20 +247,84 @@ if [ "$(count_keys "$AUTH_KEYS")" -eq 0 ]; then
     chmod 600 "$AUTH_KEYS"
     ok "Key added to $AUTH_KEYS."
 fi
-ok "Found $(count_keys "$AUTH_KEYS") SSH key(s) for '$SSH_USER'."
+ok "Found $(count_keys "$AUTH_KEYS") active SSH key(s) for '$SSH_USER'."
 
-# --- Remaining questions ---
+# --- SSH port, PQ crypto & subnet scoping ---
 if [ -z "$SSH_PORT" ]; then
     ask SSH_PORT "SSH port" "22"
 fi
 valid_port "$SSH_PORT" || die "Invalid SSH port: $SSH_PORT"
 
+PREFLIGHT_PQ_KEX="$(filter_ssh_algos kex 'mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com')"
+if [ -n "$PREFLIGHT_PQ_KEX" ]; then
+    info "Detected post-quantum SSH key exchange support: $PREFLIGHT_PQ_KEX"
+    ask_yn SSH_REQUIRE_PQ_KEX "Require post-quantum SSH key exchange ONLY (blocks downgrade; needs OpenSSH 9.9+/9.0+ on your client)?" n
+else
+    SSH_REQUIRE_PQ_KEX=no
+fi
+
+if [ "$ADMIN_SUBNETS" = "__ask__" ]; then
+    LAN_HINT="$(ip -4 route show scope link 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+    SSH_CLIENT_IP="${SSH_CONNECTION:-}"
+    SSH_CLIENT_IP="${SSH_CLIENT_IP%% *}"
+    if [ -n "$SSH_CLIENT_IP" ] || [ -n "$LAN_HINT" ]; then
+        info "Network hint: active SSH client=${SSH_CLIENT_IP:-local}, detected LAN=${LAN_HINT:-unknown}"
+    fi
+    ask ADMIN_SUBNETS "Restrict SSH (and Pi-hole admin UI) to specific CIDR(s), space-separated (e.g. ${LAN_HINT:-192.168.0.0/24}; blank = any)" ""
+fi
+for c in $ADMIN_SUBNETS; do valid_cidr "$c" || die "Invalid CIDR in ADMIN_SUBNETS: $c"; done
+if [ -n "$ADMIN_SUBNETS" ] && [ -n "${SSH_CONNECTION:-}" ] && [ "$ALLOW_ADMIN_LOCKOUT" != yes ]; then
+    SSH_CLIENT_IP="${SSH_CONNECTION%% *}"
+    if ! ip_in_cidrs "$SSH_CLIENT_IP" "$ADMIN_SUBNETS"; then
+        die "Your current SSH client IP ($SSH_CLIENT_IP) is NOT in ADMIN_SUBNETS ('$ADMIN_SUBNETS'). Refusing to lock you out."
+    fi
+fi
+
+# --- Pi-hole / DNS firewall profile ---
+PIHOLE_DEFAULT=n
+if command -v pihole >/dev/null 2>&1 || [ -d /etc/pihole ]; then
+    PIHOLE_DEFAULT=y
+    info "Detected existing Pi-hole installation."
+fi
+ask_yn PIHOLE_MODE "Configure firewall for Pi-hole / DNS server (opens 53/udp+tcp on private LAN)?" "$PIHOLE_DEFAULT"
+
+if [ "$PIHOLE_MODE" = yes ]; then
+    if [ -z "$DNS_ALLOW_SUBNETS" ]; then
+        ask DNS_ALLOW_SUBNETS "Subnets allowed to query DNS (port 53)" "$PRIVATE_SUBNETS"
+    fi
+    for c in $DNS_ALLOW_SUBNETS; do valid_cidr "$c" || die "Invalid CIDR in DNS_ALLOW_SUBNETS: $c"; done
+
+    if [ -z "$PIHOLE_ALLOW_WEB" ]; then
+        ask PIHOLE_ALLOW_WEB "Expose Pi-hole Web UI in UFW? (none = SSH tunnel only [recommended], https = 443, http = 80+443)" "none"
+    fi
+    case "$PIHOLE_ALLOW_WEB" in
+        none|https|http) ;;
+        *) die "Invalid PIHOLE_ALLOW_WEB: '$PIHOLE_ALLOW_WEB' (use none, https, or http)" ;;
+    esac
+
+    ask_yn PIHOLE_ALLOW_DHCP "Allow Pi-hole DHCP server (67/udp on LAN)?" n
+fi
+
+FWD_DEFAULT=n
+[ "$PIHOLE_MODE" = yes ] && [ "$PIHOLE_ALLOW_WEB" = none ] && FWD_DEFAULT=y
+ask_yn SSH_ALLOW_LOCAL_FORWARD "Allow SSH local port forwarding (for tunneling to Pi-hole admin UI without exposing port 80/443)?" "$FWD_DEFAULT"
+
+# --- Extra ports & egress ---
 if [ "$EXTRA_TCP_PORTS" = "__ask__" ]; then
-    ask EXTRA_TCP_PORTS "Additional inbound TCP ports to open, space-separated (e.g. 443)" ""
+    ask EXTRA_TCP_PORTS "Additional inbound TCP ports to open, space-separated (e.g. 8080)" ""
 fi
 for p in $EXTRA_TCP_PORTS; do valid_port "$p" || die "Invalid port in EXTRA_TCP_PORTS: $p"; done
 
+if [ "$EXTRA_UDP_PORTS" = "__ask__" ]; then
+    ask EXTRA_UDP_PORTS "Additional inbound UDP ports to open, space-separated (e.g. 51820)" ""
+fi
+for p in $EXTRA_UDP_PORTS; do valid_port "$p" || die "Invalid port in EXTRA_UDP_PORTS: $p"; done
+
+ask_yn UFW_STRICT_OUTGOING "Restrict OUTBOUND traffic to DNS/DoT/HTTP(S)/NTS/DHCP only (good for dedicated Pi-hole box)?" n
+
+# --- Remaining questions ---
 ask_yn INSTALL_FAIL2BAN "Install fail2ban (~40 MB RAM; UFW rate limiting is applied either way)?" y
+ask_yn ENABLE_CHRONY_NTS "Use chrony with authenticated NTS time sync (recommended for DNSSEC/TLS on RTC-less Pi)?" y
 ask_yn DISABLE_BLUETOOTH "Disable Bluetooth (firmware-level, frees the UART)?" y
 ask_yn DISABLE_AVAHI "Disable Avahi/mDNS? (you will no longer reach the Pi as <hostname>.local)" n
 ask_yn AUTO_REBOOT_UPDATES "Allow unattended-upgrades to reboot at 04:00 when a kernel update needs it?" n
@@ -216,7 +359,7 @@ else
     LOCK_ROOT_PASSWORD=n/a
 fi
 
-SUDO_NOPASSWD_FILES="$(grep -lsE "^[[:space:]]*${SSH_USER}[[:space:]].*NOPASSWD" /etc/sudoers.d/* || true)"
+SUDO_NOPASSWD_FILES="$(grep -lsE "^[[:space:]]*${SSH_USER}[[:space:]].*NOPASSWD" /etc/sudoers.d/* 2>/dev/null || true)"
 if [ -n "$SUDO_NOPASSWD_FILES" ]; then
     if passwd -S "$SSH_USER" 2>/dev/null | awk '{exit !($2=="P")}'; then
         ask_yn SUDO_REQUIRE_PASSWORD "'$SSH_USER' can sudo WITHOUT a password. Require the account password for sudo?" y
@@ -229,7 +372,7 @@ else
     SUDO_REQUIRE_PASSWORD=no
 fi
 
-TOTAL_TASKS=10
+TOTAL_TASKS=11
 ok "All questions answered. The rest runs unattended."
 
 # =================================================================================
@@ -243,12 +386,13 @@ apt-get update
 apt-get "${APT_OPTS[@]}" full-upgrade
 PKGS=(ufw unattended-upgrades)
 [ "$INSTALL_FAIL2BAN" = yes ] && PKGS+=(fail2ban python3-systemd)
+[ "$ENABLE_CHRONY_NTS" = yes ] && PKGS+=(chrony ca-certificates)
 # --no-install-recommends keeps the footprint small on 512 MB RAM / SD storage.
 apt-get "${APT_OPTS[@]}" install --no-install-recommends "${PKGS[@]}"
 ok "Packages up to date."
 
 # =================================================================================
-# 2. SSH hardening
+# 2. SSH hardening (incl. post-quantum key exchange & AEAD ciphers)
 # =================================================================================
 task 2 "Hardening SSH..."
 SSHD_CONFIG=/etc/ssh/sshd_config
@@ -277,8 +421,26 @@ if [ -n "$OPENSSH_VER" ] && [ "$(printf '%s\n8.7\n' "$OPENSSH_VER" | sort -V | h
     KBD_OPT="ChallengeResponseAuthentication"   # OpenSSH < 8.7 (Bullseye and older)
 fi
 
+# Query supported crypto AFTER apt full-upgrade so newly installed OpenSSH 10.0+
+# ML-KEM algorithms are picked up automatically.
+PQ_KEX="$(filter_ssh_algos kex 'mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com')"
+CLASSICAL_KEX="$(filter_ssh_algos kex 'curve25519-sha256,curve25519-sha256@libssh.org')"
+if [ "$SSH_REQUIRE_PQ_KEX" = yes ] && [ -n "$PQ_KEX" ]; then
+    SSH_KEX="$PQ_KEX"
+elif [ -n "$PQ_KEX" ] && [ -n "$CLASSICAL_KEX" ]; then
+    SSH_KEX="${PQ_KEX},${CLASSICAL_KEX}"
+else
+    SSH_KEX="${PQ_KEX:-$CLASSICAL_KEX}"
+fi
+SSH_CIPHERS="$(filter_ssh_algos cipher 'chacha20-poly1305@openssh.com,aes256-gcm@openssh.com')"
+SSH_MACS="$(filter_ssh_algos mac 'hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com')"
+
+TCP_FWD="no"
+[ "$SSH_ALLOW_LOCAL_FORWARD" = yes ] && TCP_FWD="local"
+
 backup "$SSHD_DROPIN"
-cat > "$SSHD_DROPIN" <<EOF
+{
+    cat <<EOF
 # Managed by pi-hardening v$SCRIPT_VERSION ($STAMP). Re-run the script to change.
 Port $SSH_PORT
 PermitRootLogin no
@@ -293,9 +455,18 @@ MaxAuthTries 3
 LoginGraceTime 30
 MaxStartups 10:30:60
 X11Forwarding no
+AllowAgentForwarding no
+AllowTcpForwarding $TCP_FWD
+AllowStreamLocalForwarding no
+GatewayPorts no
+PermitTunnel no
 ClientAliveInterval 300
 ClientAliveCountMax 2
 EOF
+    [ -n "$SSH_KEX" ] && echo "KexAlgorithms $SSH_KEX"
+    [ -n "$SSH_CIPHERS" ] && echo "Ciphers $SSH_CIPHERS"
+    [ -n "$SSH_MACS" ] && echo "MACs $SSH_MACS"
+} > "$SSHD_DROPIN"
 chmod 644 "$SSHD_DROPIN"
 
 restore_ssh() {
@@ -327,18 +498,83 @@ if systemctl is-enabled ssh.socket &>/dev/null; then
     systemctl enable "$SSH_UNIT"
 fi
 systemctl restart "$SSH_UNIT"
-ok "SSH hardened (port $SSH_PORT, keys only, user '$SSH_USER' only). Existing sessions stay open."
+ok "SSH hardened (port $SSH_PORT, keys only, user '$SSH_USER' only, KEX: ${SSH_KEX:-distro default}). Existing sessions stay open."
 
 # =================================================================================
-# 3. Firewall
+# 3. Firewall (UFW)
 # =================================================================================
 task 3 "Configuring UFW firewall..."
+UFW_IPV6=yes
+grep -qE '^[[:space:]]*IPV6=no' /etc/default/ufw 2>/dev/null && UFW_IPV6=no
+
+ufw_allow_from() {
+    # ufw_allow_from <cidr> <port> <proto> <comment>
+    local cidr="$1" port="$2" proto="$3" comment="$4"
+    if [[ $cidr == *:* ]] && [ "$UFW_IPV6" = no ]; then
+        return 0
+    fi
+    ufw allow from "$cidr" to any port "$port" proto "$proto" comment "$comment"
+}
+
 ufw --force reset >/dev/null
 ufw default deny incoming
-ufw default allow outgoing
-ufw limit "$SSH_PORT/tcp" comment 'SSH (rate limited)'
+if [ "$UFW_STRICT_OUTGOING" = yes ]; then
+    ufw default deny outgoing
+    # Essential egress for a Pi-hole + Unbound DoT + chrony NTS + apt appliance:
+    ufw allow out 53/udp comment 'DNS outbound'
+    ufw allow out 53/tcp comment 'DNS TCP outbound'
+    ufw allow out 853/tcp comment 'DNS-over-TLS outbound'
+    ufw allow out 80/tcp comment 'HTTP (apt / blocklists)'
+    ufw allow out 443/tcp comment 'HTTPS (apt / blocklists / DoH)'
+    ufw allow out 123/udp comment 'NTP outbound'
+    ufw allow out 4460/tcp comment 'NTS key exchange outbound'
+    ufw allow out 67/udp comment 'DHCP client outbound'
+    ufw allow out 68/udp comment 'DHCP client outbound'
+else
+    ufw default allow outgoing
+fi
+
+# SSH (rate-limited; optionally restricted to ADMIN_SUBNETS)
+SSH_RULES_ADDED=0
+if [ -n "$ADMIN_SUBNETS" ]; then
+    for c in $ADMIN_SUBNETS; do
+        if [[ $c == *:* ]] && [ "$UFW_IPV6" = no ]; then continue; fi
+        ufw limit from "$c" to any port "$SSH_PORT" proto tcp comment 'SSH (admin CIDR, rate limited)'
+        SSH_RULES_ADDED=$((SSH_RULES_ADDED + 1))
+    done
+fi
+if [ "$SSH_RULES_ADDED" -eq 0 ]; then
+    [ -n "$ADMIN_SUBNETS" ] && info "No matching IP family in ADMIN_SUBNETS for UFW; falling back to unrestricted rate-limited SSH."
+    ufw limit "$SSH_PORT/tcp" comment 'SSH (rate limited)'
+fi
+
+# Pi-hole / DNS profile
+if [ "$PIHOLE_MODE" = yes ]; then
+    for c in $DNS_ALLOW_SUBNETS; do
+        ufw_allow_from "$c" 53 udp 'Pi-hole DNS (UDP)'
+        ufw_allow_from "$c" 53 tcp 'Pi-hole DNS (TCP)'
+    done
+    WEB_CIDRS="${ADMIN_SUBNETS:-$PRIVATE_SUBNETS}"
+    if [ "$PIHOLE_ALLOW_WEB" = https ] || [ "$PIHOLE_ALLOW_WEB" = http ]; then
+        for c in $WEB_CIDRS; do
+            ufw_allow_from "$c" 443 tcp 'Pi-hole Admin HTTPS'
+        done
+    fi
+    if [ "$PIHOLE_ALLOW_WEB" = http ]; then
+        for c in $WEB_CIDRS; do
+            ufw_allow_from "$c" 80 tcp 'Pi-hole Admin HTTP'
+        done
+    fi
+    if [ "$PIHOLE_ALLOW_DHCP" = yes ]; then
+        ufw allow 67/udp comment 'Pi-hole DHCP'
+    fi
+fi
+
 for p in $EXTRA_TCP_PORTS; do
-    ufw allow "$p/tcp" comment 'pi-hardening extra port'
+    ufw allow "$p/tcp" comment 'pi-hardening extra TCP port'
+done
+for p in $EXTRA_UDP_PORTS; do
+    ufw allow "$p/udp" comment 'pi-hardening extra UDP port'
 done
 # Note: UFW's default before.rules already accept mDNS (5353/udp multicast) and DHCP replies.
 ufw --force enable
@@ -480,9 +716,65 @@ else
 fi
 
 # =================================================================================
-# 7. Minimize services / radios
+# 7. Authenticated time sync (chrony + NTS)
 # =================================================================================
-task 7 "Disabling non-essential services..."
+task 7 "Configuring authenticated time sync (chrony + NTS)..."
+if [ "$ENABLE_CHRONY_NTS" = yes ]; then
+    if command -v chronyd >/dev/null && chronyd -v 2>&1 | grep -q '+NTS'; then
+        CHRONY_CONF=/etc/chrony/chrony.conf
+        backup "$CHRONY_CONF"
+        mkdir -p /etc/chrony/conf.d /var/lib/chrony
+
+        # Disable unauthenticated default pools and DHCP-injected NTP servers so
+        # chrony only trusts authenticated NTS sources.
+        sed -i -E 's/^([[:space:]]*(pool|server)[[:space:]])/#\1/' "$CHRONY_CONF"
+        sed -i -E 's/^([[:space:]]*sourcedir[[:space:]]+\/run\/chrony-dhcp)/#\1/' "$CHRONY_CONF"
+        if ! grep -qE '^[[:space:]]*confdir[[:space:]]+/etc/chrony/conf\.d' "$CHRONY_CONF"; then
+            printf '\nconfdir /etc/chrony/conf.d\n' >> "$CHRONY_CONF"
+        fi
+
+        backup "$CHRONY_DROPIN"
+        cat > "$CHRONY_DROPIN" <<EOF
+# Managed by pi-hardening v$SCRIPT_VERSION ($STAMP)
+# Authenticated Network Time Security (NTS, RFC 8915) over TLS 1.3.
+# Three independent operators let chrony outvote any faulty source.
+server time.cloudflare.com iburst nts
+server nts.netnod.se iburst nts
+server ptbtime1.ptb.de iburst nts
+server ptbtime2.ptb.de iburst nts
+
+# Persist NTS cookies across reboots to minimize TLS key exchanges.
+ntsdumpdir /var/lib/chrony
+
+# Raspberry Pi boards without a battery-backed RTC boot with a stale clock.
+# nocerttimecheck 1 skips ONLY the cert date check on the very first sync
+# (CA chain and hostname are still verified); full checks apply thereafter.
+nocerttimecheck 1
+makestep 1 3
+EOF
+        chmod 644 "$CHRONY_DROPIN"
+
+        if chronyd -p >/dev/null 2>&1; then
+            systemctl enable --now chrony >/dev/null 2>&1 || systemctl enable --now chronyd >/dev/null 2>&1 || true
+            systemctl restart chrony >/dev/null 2>&1 || systemctl restart chronyd >/dev/null 2>&1 || true
+            ok "chrony configured with authenticated NTS (verify with 'chronyc -N authdata')."
+        else
+            print_color red "chronyd config check failed; restoring previous chrony configuration."
+            cp -a "$CHRONY_CONF.bak-$STAMP" "$CHRONY_CONF"
+            if [ -e "$CHRONY_DROPIN.bak-$STAMP" ]; then mv "$CHRONY_DROPIN.bak-$STAMP" "$CHRONY_DROPIN"; else rm -f "$CHRONY_DROPIN"; fi
+            systemctl restart chrony >/dev/null 2>&1 || true
+        fi
+    else
+        info "chronyd with +NTS support not found; skipping NTS configuration."
+    fi
+else
+    info "Skipped."
+fi
+
+# =================================================================================
+# 8. Minimize services / radios
+# =================================================================================
+task 8 "Disabling non-essential services..."
 disable_unit() {
     if systemctl list-unit-files "$1" 2>/dev/null | grep -q "^$1"; then
         systemctl disable --now "$1" &>/dev/null || true
@@ -516,25 +808,27 @@ fi
 ok "Services minimized."
 
 # =================================================================================
-# 8. sudo
+# 9. Accounts, console and sudo
 # =================================================================================
-task 8 "Hardening accounts, console and sudo..."
+task 9 "Hardening accounts, console and sudo..."
 # Console autologin (raspi-config "Console Autologin") gives a root-capable shell
 # to anyone who plugs in a keyboard and monitor.
 AUTOLOGIN_FILES="$(grep -lsE -- '--autologin|-a[[:space:]]' \
     /etc/systemd/system/getty@*.service.d/*.conf \
-    /etc/systemd/system/serial-getty@*.service.d/*.conf || true)"
-for f in $AUTOLOGIN_FILES; do
+    /etc/systemd/system/serial-getty@*.service.d/*.conf 2>/dev/null || true)"
+while IFS= read -r f; do
+    [ -n "$f" ] || continue
     mv "$f" "/root/$(basename "$(dirname "$f")")-$(basename "$f").bak-$STAMP"
     echo "  removed console autologin: $f (takes effect after reboot)"
-done
+done <<<"$AUTOLOGIN_FILES"
 [ -n "$AUTOLOGIN_FILES" ] && systemctl daemon-reload
 
 EMPTY_PW_USERS="$(awk -F: '$2=="" {print $1}' /etc/shadow)"
-for u in $EMPTY_PW_USERS; do
+while IFS= read -r u; do
+    [ -n "$u" ] || continue
     passwd -l "$u" >/dev/null
     echo "  locked account with EMPTY password: $u"
-done
+done <<<"$EMPTY_PW_USERS"
 
 if [ "$LOCK_ROOT_PASSWORD" = yes ]; then
     passwd -l root >/dev/null
@@ -542,7 +836,8 @@ if [ "$LOCK_ROOT_PASSWORD" = yes ]; then
 fi
 
 if [ "$SUDO_REQUIRE_PASSWORD" = yes ]; then
-    for f in $SUDO_NOPASSWD_FILES; do
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
         backup "$f"
         # Move the backup out of /etc/sudoers.d; sudo would otherwise parse it.
         mv "$f.bak-$STAMP" "/root/$(basename "$f").bak-$STAMP"
@@ -552,15 +847,18 @@ if [ "$SUDO_REQUIRE_PASSWORD" = yes ]; then
             die "visudo rejected $f; original restored."
         fi
         echo "  removed NOPASSWD for $SSH_USER in $f"
-    done
+    done <<<"$SUDO_NOPASSWD_FILES"
     echo "  sudo now asks for $SSH_USER's password"
+fi
+if grep -qsE '^[[:space:]]*%sudo[[:space:]].*NOPASSWD' /etc/sudoers.d/* 2>/dev/null; then
+    info "Note: a %sudo group NOPASSWD rule exists in /etc/sudoers.d/; review it manually if unintended."
 fi
 ok "Accounts reviewed."
 
 # =================================================================================
-# 9. Filesystem mounts and logging
+# 10. Filesystem mounts and logging
 # =================================================================================
-task 9 "Hardening temporary filesystems and logging..."
+task 10 "Hardening temporary filesystems and logging..."
 FSTAB_CHANGED=no
 fstab_add() {
     # fstab_add <mountpoint> <line>; skipped if fstab already has the mountpoint
@@ -603,23 +901,31 @@ journalctl --flush >/dev/null 2>&1 || true
 ok "Mounts and logging configured (journal: persistent, max 64 MB)."
 
 # =================================================================================
-# 10. Cleanup
+# 11. Cleanup
 # =================================================================================
-task 10 "Cleaning up..."
+task 11 "Cleaning up..."
 apt-get "${APT_OPTS[@]}" autoremove --purge
 apt-get clean
 ok "Cleanup complete."
 
 # =================================================================================
-# Summary
+# Summary & Post-Quantum Readiness Report
 # =================================================================================
 ok "==========================================================="
 ok "            Raspberry Pi Hardening Complete"
 ok "==========================================================="
 echo "  - Packages updated (full-upgrade)."
-echo "  - SSH: port $SSH_PORT, keys only, root login off, only '$SSH_USER' allowed."
-echo "  - UFW: deny inbound except SSH (rate limited)${EXTRA_TCP_PORTS:+ and TCP $EXTRA_TCP_PORTS}."
-echo "  - fail2ban: $INSTALL_FAIL2BAN"
+echo "  - SSH: port $SSH_PORT, keys only, root off, user '$SSH_USER' only, local-fwd=$TCP_FWD."
+echo "  - UFW: deny inbound; outgoing=$([ "$UFW_STRICT_OUTGOING" = yes ] && echo 'strict allowlist' || echo 'allow'); admin CIDRs=${ADMIN_SUBNETS:-any}."
+if [ "$PIHOLE_MODE" = yes ]; then
+    echo "  - Pi-hole firewall: DNS 53/udp+tcp allowed from ($DNS_ALLOW_SUBNETS); web UI=$PIHOLE_ALLOW_WEB; DHCP=$PIHOLE_ALLOW_DHCP."
+    if [ "$PIHOLE_ALLOW_WEB" = none ] && [ "$SSH_ALLOW_LOCAL_FORWARD" = yes ]; then
+        echo "    Access Pi-hole UI via SSH tunnel: ssh -p $SSH_PORT -L 8080:127.0.0.1:80 $SSH_USER@<pi-address>"
+        echo "    then open http://localhost:8080/admin in your browser."
+    fi
+    echo "    Reminder: unattended-upgrades does NOT update Pi-hole; run 'sudo pihole -up' periodically."
+fi
+echo "  - fail2ban: $INSTALL_FAIL2BAN   chrony NTS: $ENABLE_CHRONY_NTS"
 echo "  - Kernel/network sysctl hardening: $SYSCTL_CONF"
 echo "  - Automatic updates incl. Raspberry Pi repos (auto-reboot: $AUTO_REBOOT_UPDATES)."
 echo "  - Bluetooth disabled: $DISABLE_BLUETOOTH   Avahi disabled: $DISABLE_AVAHI"
@@ -629,6 +935,26 @@ echo "  - root password locked: $LOCK_ROOT_PASSWORD   sudo requires password: $S
 echo "  - /dev/shm noexec; /tmp in RAM: $TMPFS_TMP; persistent journal capped at 64 MB."
 echo "  - cloud-init disabled: $DISABLE_CLOUD_INIT"
 echo "  - Log: $LOG_FILE   Backups: *.bak-$STAMP"
+
+print_color yellow "Post-quantum cryptography readiness:"
+OPENSSL_VER="$(openssl version 2>/dev/null || echo unknown)"
+echo "    OS:      ${PRETTY_NAME:-unknown}"
+echo "    OpenSSH: $(ssh -V 2>&1)"
+echo "    SSH KEX: $(awk '/^kexalgorithms /{print $2}' <<<"$EFFECTIVE")"
+if grep -q 'mlkem768x25519-sha256' <<<"$EFFECTIVE"; then
+    echo "    SSH PQ:  ACTIVE (NIST FIPS 203 hybrid mlkem768x25519-sha256)"
+elif grep -q 'sntrup761x25519-sha512' <<<"$EFFECTIVE"; then
+    echo "    SSH PQ:  ACTIVE (pre-NIST hybrid sntrup761x25519-sha512; upgrade to Debian 13 Trixie for ML-KEM)"
+else
+    echo "    SSH PQ:  NOT AVAILABLE on this OpenSSH version (upgrade to Raspberry Pi OS Trixie)"
+fi
+echo "    OpenSSL: $OPENSSL_VER"
+if openssl list -tls-groups -tls1_3 2>/dev/null | grep -qi 'X25519MLKEM768'; then
+    echo "    TLS PQ:  ACTIVE (RFC 10024 / FIPS 203 X25519MLKEM768 enabled by default in OpenSSL 3.5+)"
+else
+    echo "    TLS PQ:  NOT AVAILABLE in $OPENSSL_VER (upgrade to Raspberry Pi OS Trixie for OpenSSL 3.5+ ML-KEM)"
+fi
+
 print_color yellow "Services listening on the network right now (anything unexpected? remove it):"
 ss -H -tulpn 2>/dev/null | awk '$5 !~ /^(127\.|\[::1\]|\[::ffff:127\.)/ {printf "    %-4s %-28s %s\n", $1, $5, $7}' || true
 echo "    (UFW blocks inbound to anything not listed in the firewall rules above.)"
