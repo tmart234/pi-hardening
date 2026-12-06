@@ -101,21 +101,31 @@ from your CenturyLink router (no 802.1Q trunking required on the router):
 - Need more wired ports for both Humans and IoT cleanly right now? **Smart switch** (two uplinks, VLAN 10 + VLAN 20).
 - Want full inter-VLAN firewalling (`IoT -> Pi:53 ONLY`), mandatory DNS redirection (killing hardcoded `8.8.8.8` / port `853`), **cross-VLAN Chromecast & Apple Home**, and router-level VPN? Put the CenturyLink modem in **Transparent Bridge Mode** and add an **OpenWrt**, **OPNsense**, or **UniFi** router (which then pairs with a smart switch over a single 802.1Q trunk cable).
 
-### Using Two Raspberry Pis (Primary + Secondary DNS)
-If you have **two Raspberry Pis**, the highest-value use is **redundant Primary + Secondary DNS**
-on your Main LAN (e.g., wired to your unmanaged **TP-Link TL-SG105** or on Main Wi-Fi):
+### Using Two Raspberry Pis (Pi 5 + Pi Zero 2 W) & Dual-Homed Hardening
 
-- Run the exact same `harden_pi.sh` + `setup_dns_dot.sh` + `harden_pihole.sh` setup on **both Pis**.
-- Give each Pi a static DHCP reservation, then put **Pi #1** in your router's **Primary DNS**
-  slot and **Pi #2** in the **Secondary DNS** slot.
-- **Why this beats a single Pi (and beats putting 1 Pi on Guest):**
-  - **Zero DNS leaks:** you never have to put `8.8.8.8` or your ISP in Secondary DNS.
-  - **Zero household downtime:** rebooting Pi #1 for kernel/AppArmor updates or `pihole -up`
-    never knocks the household offline (and makes `AUTO_REBOOT_UPDATES=yes` safe to enable on
-    staggered nights).
-  - **No fragile VLAN bridging:** you don't need to risk dual-homing a Pi across networks.
-  - *(Optional)* If you want custom allowlists/denylists synced automatically between both Pi-hole
-    v6 instances, run `nebula-sync` on one Pi.
+Depending on whether you want to keep your **Pi Zero 2 W** dual-homed (`wlan0` Main LAN + USB-Ethernet `eth0` Guest VLAN) or bring your spare **Raspberry Pi 5** into play, you have three clean designs:
+
+1. **Strongest isolation (No dual-homing) — Pi 5 on Main LAN + Pi Zero 2 W on Guest VLAN ONLY:**
+   - **Pi 5 (wired Gigabit Ethernet → `TL-SG105` → Main LAN):** Runs Pi-hole v6 + Unbound DoT + full HaGeZi lists (`pro.txt` + `tif.txt` full effortlessly on 4–8 GB RAM) for **Humans + Apple Home**. Supports Raspberry Pi Secure Boot.
+   - **Pi Zero 2 W (USB-Ethernet → CenturyLink Guest port; disable Main Wi-Fi):** Serves DNS strictly for the **Guest/IoT VLAN** (if CenturyLink lets Guest DHCP or manual TV DNS point to it).
+   - **Security win:** Zero physical bridge between Main and Guest — even a compromised Guest Pi cannot jump onto Main LAN.
+2. **Maximum network control (Solves Chromecast + Apple Home + LG TV hardcoded DNS all at once) — Pi 5 as an OpenWrt Router:**
+   - Put the CenturyLink modem in **Transparent Bridge Mode**, use **Pi 5 (built-in Gigabit Ethernet + USB-Ethernet adapter)** running **OpenWrt** as your real firewall/router, and keep the **Pi Zero 2 W** as your Pi-hole + Unbound DoT server.
+   - Unlocks true VLANs, **one-way firewall (`Main → IoT: Allow`, `IoT → Main: DROP` except Pi:53)**, **mDNS reflector** (seamless Apple Home + Chromecast across VLANs while the LG TV cannot scan Main LAN), and **forced port 53/853 redirect** (killing LG webOS hardcoded `8.8.8.8`). *(Requires a Wi-Fi AP or repurposing the CenturyLink router in AP mode, plus a cheap smart switch if wiring multiple VLANs.)*
+3. **Hardening a Dual-Homed Pi Zero 2 W (`wlan0` Main + `eth0` Guest) — if keeping current wiring:**
+   - [`harden_pi.sh`](../harden_pi.sh) automatically detects multi-homed Pis and applies five mandatory isolation controls:
+     1. **`net.ipv4.ip_forward = 0`** and **`net.ipv6.conf.*.forwarding = 0`** (kernel will never route packets between `eth0` and `wlan0`).
+     2. **`ufw default deny routed`** (firewall-layer block on inter-interface forwarding).
+     3. **`net.ipv4.conf.*.rp_filter = 2`** (loose mode so replies on the secondary VLAN interface aren't silently dropped) + **`arp_ignore = 1` / `arp_announce = 2`** (prevents cross-interface ARP leakage).
+     4. **`ADMIN_IFACE=wlan0`** (restricts SSH, optional Pi-hole Web UI, and `avahi-daemon` strictly to Main LAN — the Guest USB-Ethernet interface can **only** reach DNS port `53`).
+     5. **`PIHOLE_WEB_BIND=local`** in [`harden_pihole.sh`](../harden_pihole.sh) (Pi-hole Web UI listens only on `127.0.0.1`, unreachable from Guest even if UFW were bypassed).
+   - **Alternative 2-Pi Main-LAN redundancy:** If you don't need Guest-side Pi-hole, putting **both** Pis on Main LAN (Pi 5 = Primary DNS, Pi Zero 2 W = Secondary DNS) gives zero DNS leaks and zero downtime when rebooting either Pi.
+
+> **Why not run an mDNS reflector on a dual-homed Pi behind a CenturyLink router?**
+> Even if mDNS advertised the LG TV's Guest IP onto Main LAN, your phone's direct Chromecast
+> connection (`8008/8009/tcp`) would still go to the CenturyLink router, which drops Main ↔ Guest
+> traffic. True cross-VLAN casting requires the **router** (e.g., Pi 5 OpenWrt / OPNsense / UniFi)
+> to perform both mDNS reflection and stateful one-way firewalling.
 
 ### Apple Home (HomeKit) & Chromecast Compatibility Matrix
 Both **Apple Home (HomeKit)** and **Google Chromecast** rely on **mDNS (`224.0.0.251:5353/udp`)**

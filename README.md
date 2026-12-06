@@ -86,6 +86,7 @@ Set any of these and pass `-y` to accept the defaults for the rest:
 | `SSH_REQUIRE_PQ_KEX` | `no` | Require PQ-hybrid SSH KEX only (blocks downgrade; needs OpenSSH 9.9+/9.0+ client) |
 | `SSH_ALLOW_LOCAL_FORWARD` | `yes` if Pi-hole web UI is `none`, else `no` | Allow local SSH port forwarding (for tunneling to Pi-hole admin UI) |
 | `ADMIN_SUBNETS` | *(any)* | Space-separated CIDRs allowed to reach SSH & Pi-hole admin UI (e.g. `"192.168.0.0/24"`) |
+| `ADMIN_IFACE` | auto-prompted if multi-homed | Trusted NIC for SSH, Pi-hole admin UI & Avahi on dual-homed Pis (e.g. `"wlan0"`); Guest NIC stays DNS-only |
 | `PIHOLE_MODE` | `yes` if Pi-hole detected, else `no` | Open DNS `53/udp+tcp` scoped to `DNS_ALLOW_SUBNETS` |
 | `DNS_ALLOW_SUBNETS` | RFC1918 + IPv6 ULA/link-local | Subnets allowed to query port 53 when `PIHOLE_MODE=yes` |
 | `PIHOLE_ALLOW_WEB` | `none` | Expose Pi-hole admin UI: `none` (SSH tunnel only), `https` (443), or `http` (80+443) |

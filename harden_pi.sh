@@ -44,6 +44,7 @@ SSH_PORT="${SSH_PORT:-}"
 SSH_REQUIRE_PQ_KEX="${SSH_REQUIRE_PQ_KEX:-}"
 SSH_ALLOW_LOCAL_FORWARD="${SSH_ALLOW_LOCAL_FORWARD:-}"
 ADMIN_SUBNETS="${ADMIN_SUBNETS-__ask__}"          # e.g. "192.168.0.0/24"; empty = any
+ADMIN_IFACE="${ADMIN_IFACE-__ask__}"              # e.g. "wlan0" on a dual-homed Main+Guest Pi; empty = any
 PIHOLE_MODE="${PIHOLE_MODE:-}"                    # yes|no (auto-detected if Pi-hole present)
 DNS_ALLOW_SUBNETS="${DNS_ALLOW_SUBNETS:-}"        # defaults to private LAN subnets
 PIHOLE_ALLOW_WEB="${PIHOLE_ALLOW_WEB:-}"          # none|https|http
@@ -330,6 +331,32 @@ if [ -n "$ADMIN_SUBNETS" ] && [ -n "${SSH_CONNECTION:-}" ] && [ "$ALLOW_ADMIN_LO
     fi
 fi
 
+# Detect multi-homed Pis (e.g. wlan0 on Main LAN + USB-Ethernet eth0 on Guest VLAN)
+GLOBAL_IFACES="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $2}' | sort -u || true)"
+IFACE_COUNT="$(awk 'NF {c++} END {print c+0}' <<<"$GLOBAL_IFACES")"
+SSH_LOCAL_IP=""
+SSH_LOCAL_IFACE=""
+if [ -n "${SSH_CONNECTION:-}" ]; then
+    SSH_LOCAL_IP="$(awk '{print $3}' <<<"$SSH_CONNECTION")"
+    SSH_LOCAL_IFACE="$(ip -o addr show 2>/dev/null | awk -v ip="$SSH_LOCAL_IP" '$4 ~ "^"ip"/" {print $2; exit}' || true)"
+fi
+if [ "$ADMIN_IFACE" = "__ask__" ]; then
+    if [ "$IFACE_COUNT" -gt 1 ]; then
+        IFACE_SUMMARY="$(ip -4 -o addr show scope global 2>/dev/null | awk '{printf "%s=%s ", $2, $4}' || true)"
+        info "Multi-homed Pi detected (${IFACE_SUMMARY% })."
+        info "Restricting SSH & Pi-hole Web UI to your trusted interface keeps the Guest/IoT NIC DNS-only."
+        ask ADMIN_IFACE "Trusted interface allowed for SSH & admin UI (blank = any)" "$SSH_LOCAL_IFACE"
+    else
+        ADMIN_IFACE=""
+    fi
+fi
+if [ -n "$ADMIN_IFACE" ]; then
+    ip link show "$ADMIN_IFACE" >/dev/null 2>&1 || die "Interface '$ADMIN_IFACE' does not exist."
+    if [ -n "$SSH_LOCAL_IFACE" ] && [ "$ADMIN_IFACE" != "$SSH_LOCAL_IFACE" ] && [ "$ALLOW_ADMIN_LOCKOUT" != yes ]; then
+        die "Your active SSH session is on '$SSH_LOCAL_IFACE' ($SSH_LOCAL_IP), not '$ADMIN_IFACE'. Refusing to lock you out."
+    fi
+fi
+
 # --- Pi-hole / DNS firewall profile ---
 PIHOLE_DEFAULT=n
 if command -v pihole >/dev/null 2>&1 || [ -d /etc/pihole ]; then
@@ -566,16 +593,21 @@ UFW_IPV6=yes
 grep -qE '^[[:space:]]*IPV6=no' /etc/default/ufw 2>/dev/null && UFW_IPV6=no
 
 ufw_allow_from() {
-    # ufw_allow_from <cidr> <port> <proto> <comment>
-    local cidr="$1" port="$2" proto="$3" comment="$4"
+    # ufw_allow_from <cidr> <port> <proto> <comment> [iface]
+    local cidr="$1" port="$2" proto="$3" comment="$4" iface="${5:-}"
     if [[ $cidr == *:* ]] && [ "$UFW_IPV6" = no ]; then
         return 0
     fi
-    ufw allow from "$cidr" to any port "$port" proto "$proto" comment "$comment"
+    if [ -n "$iface" ]; then
+        ufw allow in on "$iface" from "$cidr" to any port "$port" proto "$proto" comment "$comment"
+    else
+        ufw allow from "$cidr" to any port "$port" proto "$proto" comment "$comment"
+    fi
 }
 
 ufw --force reset >/dev/null
 ufw default deny incoming
+ufw default deny routed
 if [ "$UFW_STRICT_OUTGOING" = yes ]; then
     ufw default deny outgoing
     # Essential egress for a Pi-hole + Unbound DoT + chrony NTS + apt appliance:
@@ -592,18 +624,26 @@ else
     ufw default allow outgoing
 fi
 
-# SSH (rate-limited; optionally restricted to ADMIN_SUBNETS)
+# SSH (rate-limited; optionally restricted to ADMIN_IFACE and/or ADMIN_SUBNETS)
 SSH_RULES_ADDED=0
 if [ -n "$ADMIN_SUBNETS" ]; then
     for c in $ADMIN_SUBNETS; do
         if [[ $c == *:* ]] && [ "$UFW_IPV6" = no ]; then continue; fi
-        ufw limit from "$c" to any port "$SSH_PORT" proto tcp comment 'SSH (admin CIDR, rate limited)'
+        if [ -n "$ADMIN_IFACE" ]; then
+            ufw limit in on "$ADMIN_IFACE" from "$c" to any port "$SSH_PORT" proto tcp comment 'SSH (admin iface+CIDR, rate limited)'
+        else
+            ufw limit from "$c" to any port "$SSH_PORT" proto tcp comment 'SSH (admin CIDR, rate limited)'
+        fi
         SSH_RULES_ADDED=$((SSH_RULES_ADDED + 1))
     done
 fi
 if [ "$SSH_RULES_ADDED" -eq 0 ]; then
-    [ -n "$ADMIN_SUBNETS" ] && info "No matching IP family in ADMIN_SUBNETS for UFW; falling back to unrestricted rate-limited SSH."
-    ufw limit "$SSH_PORT/tcp" comment 'SSH (rate limited)'
+    [ -n "$ADMIN_SUBNETS" ] && info "No matching IP family in ADMIN_SUBNETS for UFW; falling back to rate-limited SSH without CIDR."
+    if [ -n "$ADMIN_IFACE" ]; then
+        ufw limit in on "$ADMIN_IFACE" to any port "$SSH_PORT" proto tcp comment 'SSH (admin iface, rate limited)'
+    else
+        ufw limit "$SSH_PORT/tcp" comment 'SSH (rate limited)'
+    fi
 fi
 
 # Pi-hole / DNS profile
@@ -615,12 +655,12 @@ if [ "$PIHOLE_MODE" = yes ]; then
     WEB_CIDRS="${ADMIN_SUBNETS:-$PRIVATE_SUBNETS}"
     if [ "$PIHOLE_ALLOW_WEB" = https ] || [ "$PIHOLE_ALLOW_WEB" = http ]; then
         for c in $WEB_CIDRS; do
-            ufw_allow_from "$c" 443 tcp 'Pi-hole Admin HTTPS'
+            ufw_allow_from "$c" 443 tcp 'Pi-hole Admin HTTPS' "$ADMIN_IFACE"
         done
     fi
     if [ "$PIHOLE_ALLOW_WEB" = http ]; then
         for c in $WEB_CIDRS; do
-            ufw_allow_from "$c" 80 tcp 'Pi-hole Admin HTTP'
+            ufw_allow_from "$c" 80 tcp 'Pi-hole Admin HTTP' "$ADMIN_IFACE"
         done
     fi
     if [ "$PIHOLE_ALLOW_DHCP" = yes ]; then
@@ -676,13 +716,27 @@ fi
 # 5. Kernel parameters
 # =================================================================================
 task 5 "Hardening kernel parameters and modules..."
+# On multi-homed Pis (e.g. Main Wi-Fi + Guest USB-Ethernet), strict rp_filter=1
+# can drop valid packets on the secondary NIC; loose mode (2) stays safe without
+# breaking dual-VLAN DNS. Forwarding is always explicitly disabled so a dual-homed
+# Pi can never silently bridge VLANs.
+RP_FILTER_VAL=1
+if [ "$IFACE_COUNT" -gt 1 ] || [ -n "$ADMIN_IFACE" ]; then
+    RP_FILTER_VAL=2
+    info "Multi-homed network detected; using rp_filter=2 (loose) and enforcing ip_forward=0 + ARP isolation."
+fi
 # A leading '-' makes systemd-sysctl (used at boot) ignore keys this kernel lacks;
 # 'sysctl -e' does the same for the immediate apply below.
-cat > "$SYSCTL_CONF" <<'EOF'
+cat > "$SYSCTL_CONF" <<EOF
 # Managed by pi-hardening
 # --- Network ---
-net.ipv4.conf.all.rp_filter = 1
-net.ipv4.conf.default.rp_filter = 1
+net.ipv4.ip_forward = 0
+-net.ipv6.conf.all.forwarding = 0
+-net.ipv6.conf.default.forwarding = 0
+net.ipv4.conf.all.arp_ignore = 1
+net.ipv4.conf.all.arp_announce = 2
+net.ipv4.conf.all.rp_filter = $RP_FILTER_VAL
+net.ipv4.conf.default.rp_filter = $RP_FILTER_VAL
 net.ipv4.conf.all.accept_redirects = 0
 net.ipv4.conf.default.accept_redirects = 0
 net.ipv4.conf.all.secure_redirects = 0
@@ -923,6 +977,19 @@ fi
 if [ "$DISABLE_AVAHI" = yes ]; then
     disable_unit avahi-daemon.socket
     disable_unit avahi-daemon.service
+elif [ -n "$ADMIN_IFACE" ] && [ -f /etc/avahi/avahi-daemon.conf ]; then
+    AVAHI_CONF=/etc/avahi/avahi-daemon.conf
+    backup "$AVAHI_CONF"
+    if grep -qE '^[#[:space:]]*allow-interfaces=' "$AVAHI_CONF"; then
+        sed -i -E "s|^[#[:space:]]*allow-interfaces=.*|allow-interfaces=$ADMIN_IFACE|" "$AVAHI_CONF"
+    else
+        sed -i "/^\[server\]/a allow-interfaces=$ADMIN_IFACE" "$AVAHI_CONF"
+    fi
+    if grep -qE '^[#[:space:]]*enable-reflector=' "$AVAHI_CONF"; then
+        sed -i -E 's|^[#[:space:]]*enable-reflector=.*|enable-reflector=no|' "$AVAHI_CONF"
+    fi
+    systemctl try-restart avahi-daemon.service >/dev/null 2>&1 || true
+    echo "  restricted avahi-daemon mDNS to $ADMIN_IFACE only (reflector off)"
 fi
 if [ "$DISABLE_CLOUD_INIT" = yes ]; then
     # Settings it already applied (user, Wi-Fi via netplan/NetworkManager, SSH) stay in place.
@@ -1041,7 +1108,7 @@ ok "            Raspberry Pi Hardening Complete"
 ok "==========================================================="
 echo "  - Packages updated (full-upgrade)."
 echo "  - SSH: port $SSH_PORT, keys only, root off, user '$SSH_USER' only, local-fwd=$TCP_FWD."
-echo "  - UFW: deny inbound; outgoing=$([ "$UFW_STRICT_OUTGOING" = yes ] && echo 'strict allowlist' || echo 'allow'); admin CIDRs=${ADMIN_SUBNETS:-any}."
+echo "  - UFW: deny inbound+routed; outgoing=$([ "$UFW_STRICT_OUTGOING" = yes ] && echo 'strict allowlist' || echo 'allow'); admin iface=${ADMIN_IFACE:-any}, CIDRs=${ADMIN_SUBNETS:-any}."
 if [ "$PIHOLE_MODE" = yes ]; then
     echo "  - Pi-hole firewall: DNS 53/udp+tcp allowed from ($DNS_ALLOW_SUBNETS); web UI=$PIHOLE_ALLOW_WEB; DHCP=$PIHOLE_ALLOW_DHCP."
     if [ "$PIHOLE_ALLOW_WEB" = none ] && [ "$SSH_ALLOW_LOCAL_FORWARD" = yes ]; then
