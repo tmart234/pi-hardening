@@ -279,6 +279,29 @@ with a future quantum computer.
 - **Debian 12 (Bookworm)** ships OpenSSH 9.2 (pre-NIST `sntrup761x25519-sha512@openssh.com`) and
   OpenSSL 3.0 (no ML-KEM). Prefer a fresh Trixie image rather than hand-compiling OpenSSL.
 
+### In-Place Bookworm → Trixie Upgrade Checklist (If Not Fresh-Flashing)
+If you upgrade an existing Pi Zero 2 W in place instead of flashing a fresh card, keep these
+verified Debian 12 → 13 gotchas in mind:
+1. **Back up and run inside `tmux` with `TMPDIR=/var/tmp`:** Back up `/etc`, Pi-hole
+   (`pihole-FTL --teleporter` + `gravity.db` + `pihole.toml`), `/boot/firmware/{config,cmdline}.txt`,
+   and `pip freeze` for any Python virtual environments. Setting `TMPDIR=/var/tmp` keeps a 25%-RAM
+   `/tmp` `tmpfs` (~105 MB on a Zero 2 W) from filling up during `full-upgrade`.
+2. **LUKS `/etc/crypttab` mounts require `systemd-cryptsetup`:** Debian 13 split
+   `systemd-cryptsetup` out of `systemd`. Explicitly install `systemd-cryptsetup` before rebooting
+   so encrypted USB SSDs keep auto-unlocking on boot.
+3. **Rebuild Python virtual environments (`3.11` → `3.13`):** Bookworm venvs break when Python 3.11
+   is removed. Recreate each venv with Debian 13's `python3 -m venv` and reinstall from your saved
+   `pip freeze` manifest.
+4. **Enable FIPS 203 SSH ML-KEM & check `ssh.socket`:** After OpenSSH 10+ installs, prepend
+   `mlkem768x25519-sha256` to `KexAlgorithms` in `/etc/ssh/sshd_config.d/00-pi-hardening.conf`
+   (or re-run `harden_pi.sh`), verify `sshd -t`, and confirm `ssh.socket` stays disabled.
+5. **Check `apt autoremove` for custom service modules:** For example, if `/etc/samba/smb.conf`
+   uses macOS VFS extensions (`vfs objects = catia fruit streams_xattr`), make sure
+   `samba-vfs-modules` stays installed (`sudo apt-get install samba-vfs-modules`).
+6. **Pi-hole v6 carries across cleanly:** `pihole-FTL` v6 is statically linked and keeps running
+   without recompilation; remember `pihole-FTL --config` must be run with `sudo` (non-root prints
+   built-in defaults instead of `/etc/pihole/pihole.toml`).
+
 ### Verification Commands (Run Locally on Your Pi & Computer)
 
 1. **Verify Post-Quantum SSH key exchange** (from your laptop/desktop):

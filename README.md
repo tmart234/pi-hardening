@@ -91,6 +91,19 @@ ssh root@192.168.1.1 'sh /root/setup_openwrt_pi5.sh'
    ```
    *(All scripts can also be run interactively without `-y`.)*
 
+### Standalone Pi Zero 2 W (Before Adding the Pi 5 OpenWrt Router)
+If you are running **only the Pi Zero 2 W** on your existing router for now (planning to add the
+Pi 5 OpenWrt router later), use `PIHOLE_LISTENING_MODE=LOCAL` and skip `REV_SERVER_ROUTER`:
+```sh
+sudo PIHOLE_MODE=yes ADMIN_SUBNETS="192.168.0.0/24" ./harden_pi.sh -y
+curl -sSL https://install.pi-hole.net | bash
+sudo UPSTREAM_PROVIDER=cloudflare ./setup_dns_dot.sh -y
+sudo PIHOLE_LISTENING_MODE=LOCAL ./harden_pihole.sh -y
+```
+*(When you bring the Pi 5 OpenWrt router online later, simply expand `DNS_ALLOW_SUBNETS` in UFW to
+include your IoT VLAN and re-run `harden_pihole.sh` with `PIHOLE_LISTENING_MODE=ALL` and
+`REV_SERVER_ROUTER` pointing at OpenWrt.)*
+
 ---
 
 ### Non-interactive (`harden_pi.sh`)
@@ -113,6 +126,8 @@ Set any of these and pass `-y` to accept the defaults for the rest:
 | `EXTRA_UDP_PORTS` | *(none)* | Extra inbound UDP ports, e.g. `"51820"` |
 | `UFW_STRICT_OUTGOING` | `yes` if `PIHOLE_MODE=yes`, else `no` | Deny outbound by default except DNS, DoT (853), HTTP(S), NTP/NTS, and DHCP |
 | `INSTALL_FAIL2BAN` | `yes` | Install and configure fail2ban |
+| `FAIL2BAN_BANACTION` | `ufw` | fail2ban banaction (`ufw` or `iptables-multiport` for port-scoped bans so banned LAN hosts keep DNS) |
+| `ALLOW_IP_FORWARD` | `no` | Set `yes` on Docker hosts to leave `net.ipv4.ip_forward` untouched (kept `0` by default) |
 | `ENABLE_CHRONY_NTS` | `yes` | Replace plain NTP with `chrony` + authenticated NTS (RFC 8915) |
 | `ENABLE_APPARMOR` | `yes` | Install AppArmor and add `apparmor=1 security=apparmor` to `cmdline.txt` |
 | `DISABLE_SERIAL_CONSOLE` | `yes` | Remove UART login shell from `cmdline.txt`, disable `serial-getty`, set `enable_uart=0` |
@@ -219,6 +234,12 @@ as `<file>.bak-<timestamp>`. You can re-run all scripts safely.
   and [`docs/pi5-openwrt-router.md`](docs/pi5-openwrt-router.md) for DSA Main/IoT VLANs,
   forced Pi-hole DNS redirection, DoT/IPv6 leak blocks, scoped Avahi mDNS reflection (Apple
   Home + Chromecast), PQ SSH, HTTPS LuCI, and `chrony-nts`.
+- **Fixed sysctl boot overrides (`99-zz-pi-hardening.conf` & `/etc/ufw/sysctl.conf`)**: renamed
+  the sysctl drop-in to `99-zz-pi-hardening.conf` so `/usr/lib/sysctl.d/99-protect-links.conf`
+  no longer resets `fs.protected_fifos` back to `1` on boot, and updated `/etc/ufw/sysctl.conf`
+  so `ufw-init` preserves `log_martians=1` on boot.
+- **Multi-purpose Pi Zero 2 W options**: added `ALLOW_IP_FORWARD` (for Docker hosts) and
+  `FAIL2BAN_BANACTION` (for port-scoped `iptables-multiport` bans that preserve LAN DNS).
 - **Added [`setup_dns_dot.sh`](setup_dns_dot.sh)** (Unbound DoT + PQ TLS 1.3 + DNSSEC),
   **[`harden_pihole.sh`](harden_pihole.sh)** (automated Pi-hole v6 hardening, curated HaGeZi
   DNS Blocklists, and OpenWrt Conditional Forwarding), and

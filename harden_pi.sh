@@ -29,7 +29,8 @@ SCRIPT_VERSION="7"
 LOG_FILE="/var/log/pi-hardening.log"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 SSHD_DROPIN="/etc/ssh/sshd_config.d/00-pi-hardening.conf"
-SYSCTL_CONF="/etc/sysctl.d/99-pi-hardening.conf"
+# "99-zz-" sorts after /usr/lib/sysctl.d/99-protect-links.conf so fs.protected_fifos=2 persists on boot.
+SYSCTL_CONF="/etc/sysctl.d/99-zz-pi-hardening.conf"
 F2B_JAIL="/etc/fail2ban/jail.d/zz-pi-hardening.local"
 UU_CONF="/etc/apt/apt.conf.d/52pi-hardening-unattended-upgrades"
 MODPROBE_CONF="/etc/modprobe.d/pi-hardening.conf"
@@ -53,6 +54,8 @@ EXTRA_TCP_PORTS="${EXTRA_TCP_PORTS-__ask__}"      # e.g. "443 8080"; empty = non
 EXTRA_UDP_PORTS="${EXTRA_UDP_PORTS-__ask__}"      # e.g. "51820"; empty = none
 UFW_STRICT_OUTGOING="${UFW_STRICT_OUTGOING:-}"    # yes|no (restrict outbound to DNS/DoT/HTTPS/NTS)
 INSTALL_FAIL2BAN="${INSTALL_FAIL2BAN:-}"
+FAIL2BAN_BANACTION="${FAIL2BAN_BANACTION:-ufw}"   # ufw | iptables-multiport (port-scoped so banned LAN hosts keep DNS)
+ALLOW_IP_FORWARD="${ALLOW_IP_FORWARD:-no}"        # yes leaves net.ipv4.ip_forward alone (e.g. Docker host)
 ENABLE_CHRONY_NTS="${ENABLE_CHRONY_NTS:-}"
 ENABLE_APPARMOR="${ENABLE_APPARMOR:-}"
 DISABLE_SERIAL_CONSOLE="${DISABLE_SERIAL_CONSOLE:-}"
@@ -684,14 +687,16 @@ ok "Firewall enabled."
 # =================================================================================
 task 4 "Configuring fail2ban..."
 if [ "$INSTALL_FAIL2BAN" = yes ]; then
+    F2B_BANACTION_ALL="$FAIL2BAN_BANACTION"
+    [ "$FAIL2BAN_BANACTION" = "iptables-multiport" ] && F2B_BANACTION_ALL="iptables-allports"
     # Bookworm+ has no /var/log/auth.log (journald only), so the stock sshd jail
     # cannot start unless the systemd backend is used.
     cat > "$F2B_JAIL" <<EOF
 # Managed by pi-hardening v$SCRIPT_VERSION
 [DEFAULT]
 backend = systemd
-banaction = ufw
-banaction_allports = ufw
+banaction = $FAIL2BAN_BANACTION
+banaction_allports = $F2B_BANACTION_ALL
 bantime = 1h
 bantime.increment = true
 findtime = 10m
@@ -725,12 +730,21 @@ if [ "$IFACE_COUNT" -gt 1 ] || [ -n "$ADMIN_IFACE" ]; then
     RP_FILTER_VAL=2
     info "Multi-homed network detected; using rp_filter=2 (loose) and enforcing ip_forward=0 + ARP isolation."
 fi
+if [ -f /etc/sysctl.d/99-pi-hardening.conf ] && [ "$SYSCTL_CONF" != "/etc/sysctl.d/99-pi-hardening.conf" ]; then
+    mv /etc/sysctl.d/99-pi-hardening.conf "/root/99-pi-hardening.conf.bak-$STAMP"
+    info "Archived legacy /etc/sysctl.d/99-pi-hardening.conf -> /root/99-pi-hardening.conf.bak-$STAMP"
+fi
+IP_FWD_LINE="net.ipv4.ip_forward = 0"
+if [ "$ALLOW_IP_FORWARD" = yes ]; then
+    IP_FWD_LINE="# net.ipv4.ip_forward left unchanged (ALLOW_IP_FORWARD=yes, e.g. Docker)"
+    info "ALLOW_IP_FORWARD=yes: leaving net.ipv4.ip_forward unchanged."
+fi
 # A leading '-' makes systemd-sysctl (used at boot) ignore keys this kernel lacks;
 # 'sysctl -e' does the same for the immediate apply below.
 cat > "$SYSCTL_CONF" <<EOF
 # Managed by pi-hardening
 # --- Network ---
-net.ipv4.ip_forward = 0
+$IP_FWD_LINE
 -net.ipv6.conf.all.forwarding = 0
 -net.ipv6.conf.default.forwarding = 0
 net.ipv4.conf.all.arp_ignore = 1
@@ -746,6 +760,7 @@ net.ipv4.conf.default.send_redirects = 0
 net.ipv4.conf.all.accept_source_route = 0
 net.ipv4.conf.default.accept_source_route = 0
 net.ipv4.conf.all.log_martians = 1
+net.ipv4.conf.default.log_martians = 1
 net.ipv4.icmp_echo_ignore_broadcasts = 1
 net.ipv4.icmp_ignore_bogus_error_responses = 1
 net.ipv4.tcp_syncookies = 1
@@ -769,6 +784,12 @@ fs.protected_fifos = 2
 fs.protected_regular = 2
 fs.suid_dumpable = 0
 EOF
+# UFW loads /etc/ufw/sysctl.conf after systemd-sysctl on boot and ships log_martians=0 by default.
+if [ -f /etc/ufw/sysctl.conf ] && grep -qE '^net/ipv4/conf/(all|default)/log_martians=0' /etc/ufw/sysctl.conf; then
+    cp -a /etc/ufw/sysctl.conf "/root/ufw-sysctl.conf.bak-$STAMP"
+    sed -i -E 's#^(net/ipv4/conf/(all|default)/log_martians)=0#\1=1#' /etc/ufw/sysctl.conf
+    info "Updated /etc/ufw/sysctl.conf so UFW preserves log_martians=1 on boot."
+fi
 sysctl -e -q -p "$SYSCTL_CONF" || info "Some sysctl keys could not be applied on this kernel (see above)."
 ok "Kernel parameters applied."
 
