@@ -48,9 +48,9 @@ PIHOLE_WEB_BIND="${PIHOLE_WEB_BIND:-}"               # local | https | keep
 PIHOLE_MAX_DB_DAYS="${PIHOLE_MAX_DB_DAYS:-}"         # integer days (default 7; 0 disables long-term DB)
 PIHOLE_PRIVACY_LEVEL="${PIHOLE_PRIVACY_LEVEL:-}"     # 0 | 1 | 2 | 3
 DISABLE_PIHOLE_NTP="${DISABLE_PIHOLE_NTP:-}"         # yes | no
-REV_SERVER_ROUTER="${REV_SERVER_ROUTER-__ask__}"     # e.g. "192.168.10.1" (OpenWrt Pi 5 IP; blank skips)
-REV_SERVER_SUBNETS="${REV_SERVER_SUBNETS:-}"         # space-separated CIDRs, e.g. "192.168.10.0/24 192.168.20.0/24"
-REV_SERVER_DOMAIN="${REV_SERVER_DOMAIN:-lan}"        # local DHCP domain (OpenWrt default: lan)
+REV_SERVER_ROUTER="${REV_SERVER_ROUTER-__ask__}"     # e.g. "192.168.0.1" (your router IP for local hostnames; blank skips)
+REV_SERVER_SUBNETS="${REV_SERVER_SUBNETS:-}"         # space-separated CIDRs, e.g. "192.168.0.0/24"
+REV_SERVER_DOMAIN="${REV_SERVER_DOMAIN:-lan}"        # local DHCP domain (e.g. lan or home.arpa)
 
 print_color() {
     case "$1" in
@@ -245,13 +245,13 @@ NTP_DEFAULT=y
 ask_yn DISABLE_PIHOLE_NTP "Disable Pi-hole's built-in unauthenticated NTP server/client (prevents conflict with chrony NTS)?" "$NTP_DEFAULT"
 
 if [ "$REV_SERVER_ROUTER" = "__ask__" ]; then
-    ask REV_SERVER_ROUTER "Conditional Forwarding router IP for local DHCP hostnames (e.g. Pi 5 OpenWrt IP 192.168.10.1; blank = skip)" ""
+    ask REV_SERVER_ROUTER "Conditional Forwarding router IP for local DHCP hostnames (e.g. your router IP 192.168.0.1; blank = skip)" ""
 fi
 if [ -n "$REV_SERVER_ROUTER" ]; then
     valid_ipv4 "$REV_SERVER_ROUTER" || die "Invalid REV_SERVER_ROUTER: '$REV_SERVER_ROUTER'"
     if [ -z "$REV_SERVER_SUBNETS" ]; then
         DEFAULT_REV_SUBNET="$(awk -F. '{printf "%s.%s.%s.0/24", $1, $2, $3}' <<< "$REV_SERVER_ROUTER")"
-        ask REV_SERVER_SUBNETS "Subnets to forward reverse PTR lookups for (space-separated CIDRs, e.g. '192.168.10.0/24 192.168.20.0/24')" "$DEFAULT_REV_SUBNET"
+        ask REV_SERVER_SUBNETS "Subnets to forward reverse PTR lookups for (space-separated CIDRs, e.g. '192.168.0.0/24')" "$DEFAULT_REV_SUBNET"
     fi
     for s in $REV_SERVER_SUBNETS; do
         valid_ipv4_cidr "$s" || die "Invalid CIDR in REV_SERVER_SUBNETS: '$s'"
@@ -305,7 +305,7 @@ pihole-FTL --config dns.rateLimit.count 1000 >/dev/null
 pihole-FTL --config dns.rateLimit.interval 60 >/dev/null
 pihole-FTL --config dns.listeningMode "$PIHOLE_LISTENING_MODE" >/dev/null
 
-# Optional Conditional Forwarding (resolves local DHCP hostnames from OpenWrt router)
+# Optional Conditional Forwarding (resolves local DHCP hostnames from your router)
 if [ -n "$REV_SERVER_ROUTER" ]; then
     REV_JSON=""
     for s in $REV_SERVER_SUBNETS; do
